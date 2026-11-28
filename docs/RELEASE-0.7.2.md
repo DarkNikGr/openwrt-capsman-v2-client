@@ -72,6 +72,8 @@ capagent 0.7.2
   (7,537,762 B)
 * `capagent-mipsel`:
   `0d7f14be424de3a575eb793dfdb26e71d61e57b34c88c37afb94c1b83fc912a4`
+* `capagent-aarch64`:
+  `7f214f25243caa04b34c37c952cf5323678c0a2a804f6181a655ccebef19b9ea`
 * `mt76x02-lib.ko`:
   `1fb5b0cfe8a2211f795039d476d563da2350fe3b0d7bd0ee5bd8ca52e5670991`
 * wpad md5 `d0092a8e35b26509390e9907c449f71e` (no `9999k`)
