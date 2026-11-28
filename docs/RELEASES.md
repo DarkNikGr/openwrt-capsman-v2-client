@@ -1,10 +1,11 @@
 # Release notes index
 
-Current release: **v0.7.1**. The version is stored in
+Current release: **v0.7.2**. The version is stored in
 [`../VERSION`](../VERSION) and printed by `capagent --version`.
 
 | Release | Headline |
 |---|---|
+| [`0.7.2`](RELEASE-0.7.2.md) | driver-only dynamic 5 GHz; hostapd `9999k` removed |
 | [`0.7.1`](RELEASE-0.7.1.md) | fallback cleanup: no static/`PER_VAP` knobs; per-VAP is automatic |
 | [`0.7.0`](RELEASE-0.7.0.md) | dynamic 5 GHz provisioning, no static/fake (F92); patched mt76x02 + hostapd no-ACK |
 | [`0.6.9`](RELEASE-0.6.9.md) | real 5 GHz radio + 3 slaves, no fake radios (F90); 6 GHz 1 radio + 3 virtuals (F91) |
@@ -28,14 +29,15 @@ Current release: **v0.7.1**. The version is stored in
 | [`0.5.0`](RELEASE-0.5.0.md) | PSK-free CAP completes the 4-way; zero-touch image flashed |
 | [`0.4.0`](RELEASE-0.4.0.md) | initial manager-only image and certificate enrolment |
 
-The v0.7.1 image sha256 is
-`5feb77b57c4dd97954855f5c1bd7e70853a39f2297c532cbce168486ff035baf`
+The v0.7.2 image sha256 is
+`0b5e47ce414c922431c850784dc8d74e90a685ae7e499b405a90e38a5f242eff`
 (7,537,762 B). The reference Xiaomi now runs **two real radios, eight SSIDs,
 no fake, no static**: two normal dynamic provisioning rules (2.4 master+3
 slaves, 5 GHz master+3 virtuals `2A:...:85/86/87`), all eight station tests
-`authorized: yes`, including after a cold reboot, using the patched
-`mt76x02-lib.ko` and the `9999k` hostapd tolerance. The older
-one-CAP/eight-radio (`cap=OpenWrt-CAPSOLO`) layout still works.
+`authorized: yes`, including after a cold reboot, using the driver-only
+`mt76x02-lib.ko` (slots + RX + TX ACK). `hide-ssid=yes` is applied on both
+bands. The older one-CAP/eight-radio (`cap=OpenWrt-CAPSOLO`) layout still
+works.
 
 Per-release files are historical: a limitation written in an old note may
 have been fixed later. Use [`../README.md`](../README.md),

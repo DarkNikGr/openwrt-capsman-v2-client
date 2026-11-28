@@ -1,5 +1,9 @@
 # v0.7.1 — fallback cleanup
 
+> **Historical:** the hostapd `9999k` no-ACK tolerance mentioned here was
+> removed in v0.7.2; the driver-only `force_ack_status` promotion replaces it.
+> See [`RELEASE-0.7.2.md`](RELEASE-0.7.2.md).
+
 Small cleanup release on v0.7.0. The live 5 GHz dynamic provisioning fix is
 unchanged; the obsolete fallback switches around it are gone.
 

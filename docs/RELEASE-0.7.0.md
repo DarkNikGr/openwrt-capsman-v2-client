@@ -1,5 +1,9 @@
 # v0.7.0 — dynamic 5 GHz provisioning, no static and no fake radios (F92)
 
+> **Historical:** the hostapd `9999k` no-ACK tolerance described here was
+> replaced in v0.7.2 by the driver-only `force_ack_status` promotion
+> (`patches/mt76/0001` + `0002`). See [`RELEASE-0.7.2.md`](RELEASE-0.7.2.md).
+
 The 5 GHz radio now works like the 2.4 GHz one: **one real radio + three
 manager-provisioned virtual APs**, all four SSIDs authenticate, and the
 manager uses a normal **provisioning rule** (`master-configuration` +

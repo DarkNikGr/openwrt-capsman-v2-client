@@ -46,7 +46,7 @@ Legend:
 | Setting | Status | Evidence / why |
 |---|---|---|
 | `ssid` | ✅ live | beacon carries the manager's SSID |
-| `hide-ssid=yes` | ✅ live | `cap-hidden` is not in scan results |
+| `hide-ssid=yes` | ✅ **live (v0.7.2)** | `0x6016` TLV `0x09` = 1 → hostapd `ignore_broadcast_ssid=1` on the matching BSS (2.4 multi-BSS and 5/6 GHz per-VAP). Live: `cap-hidden` is absent from a host scan (0 results) and still connects with `scan_ssid=1` |
 | `security` (see below) | ✅ live | RSN IE from the manager, byte-identical |
 | `datapath` (see below) | ✅ live | VLAN per VAP |
 | `channel.frequency`, `band`, `width` (20/40/80) | ✅ live | `hw_mode`/`channel`/`ht_capab` derived. 6 GHz `6ghz-ax` is live at 20/40/80/160 on the virtual radio with descriptor band `0x04` (160 = width 5, not 4); `6ghz-be` uses `0x06` for EHT. 320 MHz EHT is encoded by v0.6.8 (`op_class=137`, `eht_oper_chwidth=9`, F89) |
@@ -102,7 +102,7 @@ Legend:
 | Setting | Status | Evidence / why |
 |---|---|---|
 | `action=create-dynamic-enabled` | ✅ live | 8 VAPs from two rules, or 8 masters from eight fake-radio rules (multi-identity/solo) |
-| `master-configuration` + `slave-configurations` | ✅ **live** | 1 master + 3 virtuals per radio, all four authenticate on both bands. 2.4 GHz uses the manager's derived BSSIDs; 5 GHz uses the dynamic `2A:...:85/86/87` with `patches/mt76/0001` (sequential slots + RX drop fix) and `patches/9999k` (hostapd no-ACK tolerance), plus one hostapd per VAP (F92). Solo/multi-identity: 8 masters |
+| `master-configuration` + `slave-configurations` | ✅ **live** | 1 master + 3 virtuals per radio, all four authenticate on both bands. 2.4 GHz uses the manager's derived BSSIDs; 5 GHz uses the dynamic `2A:...:85/86/87` with `patches/mt76/0001` + `0002` (sequential slots, RX drop fix, driver TX ACK promotion), plus one hostapd per VAP (F92). Solo/multi-identity: 8 masters |
 | `radio-mac` | ✅ live | matched against NEWPHY; on 5 GHz the real radio carries a dynamic master+3 manager virtuals (F92); a fake-radio layout needs a distinct first byte per radio (F74) |
 | `require-peer-certificate=no` | ✅ live | zero-touch enrolment (`0x76` → `0x77`/`0x78`) |
 | `enabled=yes`, `generated-ca-certificate` | ✅ live | the CAP pins the CA when `--ca-cert` is present |

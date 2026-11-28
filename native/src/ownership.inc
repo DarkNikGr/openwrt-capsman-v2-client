@@ -1098,7 +1098,8 @@ static uint32_t own_cfg_hash(const uint8_t *b, uint16_t n)
         uint16_t t = (uint16_t)((b[i] << 8) | b[i + 1]);
         uint16_t l = (uint16_t)((b[i + 2] << 8) | b[i + 3]);
         if (i + 4 + l > n) break;
-        if (t == 0x03 || t == 0x04 || t == 0x0a || t == 0x7d || t == 0x24) {
+        if (t == 0x03 || t == 0x04 || t == 0x09 || t == 0x0a ||
+            t == 0x7d || t == 0x24) {
             h ^= t; h *= 16777619u;
             h ^= l; h *= 16777619u;
             for (uint16_t k = 0; k < l; k++) {

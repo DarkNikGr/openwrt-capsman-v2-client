@@ -1,0 +1,266 @@
+--- a/mt76x02_util.c
++++ b/mt76x02_util.c
+@@ -201,6 +201,105 @@
+ }
+ EXPORT_SYMBOL_GPL(mt76x02_init_device);
+ 
++/*
++ * Set when an AP vif is created whose address is outside the radio's base
++ * prefix.  The MAC only compares the received address against the single
++ * MT_MAC_ADDR/MT_MAC_BSSID base (with the MBSS index byte partially masked),
++ * so such a BSSID can transmit but never receive.  Clearing RX_FILTR_CFG bit 2
++ * ("drop not to me", called PROMISC in mt76) makes the MAC deliver frames for
++ * any BSSID and lets mac80211 demux by the real BSSID again.
++ */
++static bool mt76x02_rx_accept_all;
++static bool mt76x02_accept_any_bssid = true;
++
++module_param_named(accept_any_bssid, mt76x02_accept_any_bssid, bool, 0644);
++MODULE_PARM_DESC(accept_any_bssid,
++	"Deliver RX frames addressed to any BSSID when an AP vif is outside the radio base prefix (default: on)");
++
++/*
++ * The TX-status ACK bit (MT_TX_STAT_FIFO_SUCCESS) is produced by the MAC's
++ * own address matcher, not by RX_FILTR_CFG.  With a single base address
++ * (MT_MAC_ADDR/MT_MAC_BSSID) an ACK whose RA differs in byte 5 - i.e. the
++ * RouterOS dynamic slaves 2A:..:85/86/87 vs base 28:..:83 - is discarded by
++ * that matcher, so TXQ_OK stays 0 even though the peer really sent the ACK.
++ *
++ * force_ack_status=1 promotes such a status to IEEE80211_TX_STAT_ACK for
++ * unicast frames on an AP vif outside the base prefix.  The master, the
++ * byte-0 static slaves, 2.4 GHz and station mode are not touched.
++ */
++static bool mt76x02_ack_force = true;
++module_param_named(force_ack_status, mt76x02_ack_force, bool, 0644);
++MODULE_PARM_DESC(force_ack_status,
++	"Treat an unmatched hardware ACK as success for AP vifs outside the radio base prefix (default: on)");
++
++/*
++ * Alternative / diagnostic path: change the base-address byte-5 mask or the
++ * MBSS index byte instead of promoting the status.  0xff/-1 are the stock
++ * values (no write).  u2me_mask=0x07/0x00 and mbss_idx_byte=5 are the
++ * documented candidates (see the report).
++ */
++static uint mt76x02_u2me_mask = 0xff;
++module_param_named(u2me_mask, mt76x02_u2me_mask, uint, 0644);
++MODULE_PARM_DESC(u2me_mask,
++	"MT_MAC_ADDR_DW1 UNICAST_TO_ME byte-5 mask to program for out-of-prefix AP vifs (stock: 0xff)");
++
++static int mt76x02_mbss_idx_byte = -1;
++module_param_named(mbss_idx_byte, mt76x02_mbss_idx_byte, int, 0644);
++MODULE_PARM_DESC(mbss_idx_byte,
++	"MT_MAC_BSSID_DW1 MBSS_IDX_BYTE to program for out-of-prefix AP vifs (-1: leave stock)");
++
++static bool mt76x02_dump_regs = true;
++module_param_named(dump_regs, mt76x02_dump_regs, bool, 0644);
++MODULE_PARM_DESC(dump_regs,
++	"Dump MAC address/APC/filter registers on vif add and on out-of-prefix TX status (default: on)");
++
++/* Same address set as mt76x02_config_mac_addr_list(): byte 0 varies, 1..5 fixed. */
++static bool mt76x02_addr_in_base_prefix(struct mt76x02_dev *dev, const u8 *addr)
++{
++	return !memcmp(addr + 1, dev->mphy.macaddr + 1, ETH_ALEN - 1);
++}
++
++bool mt76x02_tx_needs_ack_override(struct mt76x02_dev *dev,
++				   struct ieee80211_tx_info *info,
++				   struct sk_buff *skb)
++{
++	struct ieee80211_vif *vif;
++	struct ieee80211_hdr *hdr;
++
++	if (!mt76x02_ack_force || !skb)
++		return false;
++
++	vif = info->control.vif;
++	if (vif)
++		return vif->type == NL80211_IFTYPE_AP &&
++		       !mt76x02_addr_in_base_prefix(dev, vif->addr);
++
++	/*
++	 * Some mgmt-tx paths do not leave control.vif in the status skb.
++	 * addr2 is our own transmit address for every frame, so use it as a
++	 * fallback for management frames only (never station data).
++	 */
++	hdr = (struct ieee80211_hdr *)skb->data;
++	return ieee80211_is_mgmt(hdr->frame_control) &&
++	       !mt76x02_addr_in_base_prefix(dev, hdr->addr2);
++}
++
++static void mt76x02_dump_mac_regs(struct mt76x02_dev *dev, const char *tag,
++				  int idx)
++{
++	u8 widx = MT_VIF_WCID(idx);
++
++	dev_info(dev->mt76.dev,
++		 "%s idx=%d: MAC_ADDR=%08x/%08x MAC_BSSID=%08x/%08x APC[%d]=%08x/%08x RXFLTR=%08x WCID_ATTR[%u]=%08x\n",
++		 tag, idx,
++		 mt76_rr(dev, MT_MAC_ADDR_DW0), mt76_rr(dev, MT_MAC_ADDR_DW1),
++		 mt76_rr(dev, MT_MAC_BSSID_DW0), mt76_rr(dev, MT_MAC_BSSID_DW1),
++		 idx, mt76_rr(dev, MT_MAC_APC_BSSID_L(idx & 7)),
++		 mt76_rr(dev, MT_MAC_APC_BSSID_H(idx & 7)),
++		 mt76_rr(dev, MT_RX_FILTR_CFG),
++		 widx, mt76_rr(dev, MT_WCID_ATTR(widx)));
++}
++
+ void mt76x02_configure_filter(struct ieee80211_hw *hw,
+ 			      unsigned int changed_flags,
+ 			      unsigned int *total_flags, u64 multicast)
+@@ -218,6 +317,9 @@
+ 
+ 	dev->mt76.rxfilter &= ~MT_RX_FILTR_CFG_OTHER_BSS;
+ 
++	if (mt76x02_rx_accept_all)
++		dev->mt76.rxfilter &= ~MT_RX_FILTR_CFG_PROMISC;
++
+ 	MT76_FILTER(FCSFAIL, MT_RX_FILTR_CFG_CRC_ERR);
+ 	MT76_FILTER(PLCPFAIL, MT_RX_FILTR_CFG_PHY_ERR);
+ 	MT76_FILTER(CONTROL, MT_RX_FILTR_CFG_ACK |
+@@ -306,8 +408,16 @@
+ 	     memcmp(vif->addr + 1, dev->mphy.macaddr + 1, ETH_ALEN - 1)))
+ 		mt76x02_mac_setaddr(dev, vif->addr);
+ 
+-	if (vif->addr[0] & BIT(1))
+-		idx = 1 + (((dev->mphy.macaddr[0] ^ vif->addr[0]) >> 2) & 7);
++	/*
++	 * Do not derive the hardware BSS slot from BSSID byte 0.  That rule
++	 * only covers the eight byte0 values published by
++	 * mt76x02_config_mac_addr_list() and makes every virtual AP that shares
++	 * byte 0 collide on one slot (the second one fails with -EBUSY).
++	 * Assign the first free slot instead, like mt7603 does.  All per-BSS
++	 * state (APC_BSSID, beacon slot, MT_VIF_WCID, WCID BSS_IDX) is keyed on
++	 * mvif->idx, and the RX BSS index is not read by this driver.
++	 */
++	idx = __ffs64(~dev->mt76.vif_mask);
+ 
+ 	/*
+ 	 * Client mode typically only has one configurable BSSID register,
+@@ -326,12 +436,52 @@
+ 		idx += 8;
+ 
+ 	/* vif is already set or idx is 8 for AP/Mesh/... */
+-	if (dev->mt76.vif_mask & BIT_ULL(idx) ||
++	if (dev->mt76.vif_mask & BIT_ULL(idx) || idx > 15 ||
+ 	    (vif->type != NL80211_IFTYPE_STATION && idx > 7))
+ 		return -EBUSY;
+ 
+ 	dev->mt76.vif_mask |= BIT_ULL(idx);
+ 
++	dev_info(dev->mt76.dev, "vif %pM type %d -> hw BSS slot %u (base %pM)\n",
++		 vif->addr, vif->type, idx, dev->mphy.macaddr);
++
++	if (vif->type != NL80211_IFTYPE_STATION &&
++	    !mt76x02_addr_in_base_prefix(dev, vif->addr)) {
++		dev_info(dev->mt76.dev,
++			 "vif %pM is outside base prefix %pM: clearing RX drop-not-to-me\n",
++			 vif->addr, dev->mphy.macaddr);
++		if (mt76x02_accept_any_bssid) {
++			mt76x02_rx_accept_all = true;
++			dev->mt76.rxfilter &= ~MT_RX_FILTR_CFG_PROMISC;
++			mt76_wr(dev, MT_RX_FILTR_CFG, dev->mt76.rxfilter);
++		}
++
++		/*
++		 * The ACK-response matcher is fed by the base registers, not
++		 * by RX_FILTR_CFG and not by APC_BSSID.  Re-program the byte-5
++		 * compare mask / index byte only when asked to, so the stock
++		 * path stays bit-identical.
++		 */
++		if (mt76x02_u2me_mask != 0xff) {
++			mt76_rmw_field(dev, MT_MAC_ADDR_DW1,
++				       MT_MAC_ADDR_DW1_U2ME_MASK,
++				       mt76x02_u2me_mask);
++			dev_info(dev->mt76.dev,
++				 "vif %pM: UNICAST_TO_ME mask -> 0x%02x\n",
++				 vif->addr, mt76x02_u2me_mask);
++		}
++		if (mt76x02_mbss_idx_byte >= 0) {
++			mt76_rmw_field(dev, MT_MAC_BSSID_DW1,
++				       MT_MAC_BSSID_DW1_MBSS_IDX_BYTE,
++				       mt76x02_mbss_idx_byte);
++			dev_info(dev->mt76.dev,
++				 "vif %pM: MBSS_IDX_BYTE -> %d\n",
++				 vif->addr, mt76x02_mbss_idx_byte);
++		}
++		if (mt76x02_dump_regs)
++			mt76x02_dump_mac_regs(dev, "vif-add", idx);
++	}
++
+ 	mt76x02_vif_init(dev, vif, idx);
+ 	return 0;
+ }
+@@ -642,8 +792,12 @@
+ 
+ 	mutex_lock(&dev->mt76.mutex);
+ 
+-	if (changed & BSS_CHANGED_BSSID)
++	if (changed & BSS_CHANGED_BSSID) {
+ 		mt76x02_mac_set_bssid(dev, mvif->idx, info->bssid);
++		if (mt76x02_dump_regs &&
++		    !mt76x02_addr_in_base_prefix(dev, vif->addr))
++			mt76x02_dump_mac_regs(dev, "bssid-set", mvif->idx);
++	}
+ 
+ 	if (changed & BSS_CHANGED_HT || changed & BSS_CHANGED_ERP_CTS_PROT)
+ 		mt76x02_mac_set_tx_protection(dev, info->use_cts_prot,
+--- a/mt76x02_mac.c
++++ b/mt76x02_mac.c
+@@ -619,6 +619,29 @@
+ 		*update = 1;
+ 	}
+ 
++	/*
++	 * The MAC decides TXQ_OK from its own address matcher.  For an AP vif
++	 * whose address is outside the radio base prefix that matcher rejects
++	 * the peer's ACK, even though the frame was received and ACKed on the
++	 * air.  Promote the status so mac80211/hostapd see the ACK.
++	 */
++	if (status.skb && stat->ack_req && !stat->success &&
++	    mt76x02_tx_needs_ack_override(dev, status.info, status.skb)) {
++		static int ack_override_log;
++		struct ieee80211_hdr *hdr =
++			(struct ieee80211_hdr *)status.skb->data;
++
++		status.info->flags |= IEEE80211_TX_STAT_ACK;
++
++		if (ack_override_log < 12) {
++			dev_info(dev->mt76.dev,
++				 "txstat %pM on %pM: hw ack_req=1 success=0 -> ACK (wcid=%u pktid=%#x retry=%u)\n",
++				 hdr->addr1, hdr->addr2,
++				 stat->wcid, stat->pktid, stat->retry);
++			ack_override_log++;
++		}
++	}
++
+ 	if (status.skb) {
+ 		info = *status.info;
+ 		len = status.skb->len;
+--- a/mt76x02.h
++++ b/mt76x02.h
+@@ -187,6 +187,9 @@
+ int mt76x02_set_rts_threshold(struct ieee80211_hw *hw, u32 val);
+ void mt76x02_remove_hdr_pad(struct sk_buff *skb, int len);
+ bool mt76x02_tx_status_data(struct mt76_dev *mdev, u8 *update);
++bool mt76x02_tx_needs_ack_override(struct mt76x02_dev *dev,
++				   struct ieee80211_tx_info *info,
++				   struct sk_buff *skb);
+ void mt76x02_queue_rx_skb(struct mt76_dev *mdev, enum mt76_rxq_id q,
+ 			  struct sk_buff *skb, u32 *info);
+ void mt76x02_rx_poll_complete(struct mt76_dev *mdev, enum mt76_rxq_id q);
+--- a/mt76x02_regs.h
++++ b/mt76x02_regs.h
+@@ -514,7 +514,14 @@
+ #define MT_RX_FILTR_CFG_CRC_ERR		BIT(0)
+ #define MT_RX_FILTR_CFG_PHY_ERR		BIT(1)
+ #define MT_RX_FILTR_CFG_PROMISC		BIT(2)
++/*
++ * BIT(2) is the "drop not to me" bit (rt2800: RX_FILTER_CFG_DROP_NOT_TO_ME),
++ * not a promiscuous-accept bit: set = drop frames whose RA is not this
++ * radio's address.  BIT(3) is DROP_NOT_MY_BSSID (mt76 calls it OTHER_BSS).
++ */
++#define MT_RX_FILTR_CFG_DROP_NOT_TO_ME	MT_RX_FILTR_CFG_PROMISC
+ #define MT_RX_FILTR_CFG_OTHER_BSS	BIT(3)
++
+ #define MT_RX_FILTR_CFG_VER_ERR		BIT(4)
+ #define MT_RX_FILTR_CFG_MCAST		BIT(5)
+ #define MT_RX_FILTR_CFG_BCAST		BIT(6)

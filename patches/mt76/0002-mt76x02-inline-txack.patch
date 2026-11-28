@@ -1,0 +1,189 @@
+--- a/mt76x02_mac.c
++++ b/mt76x02_mac.c
+@@ -624,21 +624,33 @@
+ 	 * whose address is outside the radio base prefix that matcher rejects
+ 	 * the peer's ACK, even though the frame was received and ACKed on the
+ 	 * air.  Promote the status so mac80211/hostapd see the ACK.
++	 *
++	 * The decision is taken from the 802.11 header, not from
++	 * info->control.vif: mt76x02_mac_fill_tx_status() above has already
++	 * written info->status.*, which lives in the same union as
++	 * info->control, so control.vif is clobbered by the time we get here
++	 * (observed: 0x83470100, type 0).  addr2 is the transmitter address of
++	 * every frame we send, i.e. the vif address; a station/mesh/ad-hoc vif
++	 * uses the radio base address, so only AP vifs outside the base prefix
++	 * (the RouterOS dynamic 2A:..:85/86/87) can match.  The header itself
++	 * is untouched by the status fill.
+ 	 */
+-	if (status.skb && stat->ack_req && !stat->success &&
+-	    mt76x02_tx_needs_ack_override(dev, status.info, status.skb)) {
++	if (status.skb && stat->ack_req && !stat->success && mt76x02_ack_force) {
+ 		static int ack_override_log;
+-		struct ieee80211_hdr *hdr =
+-			(struct ieee80211_hdr *)status.skb->data;
++		struct sk_buff *skb = status.skb;
++		struct ieee80211_hdr *hdr = (struct ieee80211_hdr *)skb->data;
+ 
+-		status.info->flags |= IEEE80211_TX_STAT_ACK;
++		if (memcmp(hdr->addr2 + 1, dev->mphy.macaddr + 1,
++			   ETH_ALEN - 1)) {
++			status.info->flags |= IEEE80211_TX_STAT_ACK;
+ 
+-		if (ack_override_log < 12) {
+-			dev_info(dev->mt76.dev,
+-				 "txstat %pM on %pM: hw ack_req=1 success=0 -> ACK (wcid=%u pktid=%#x retry=%u)\n",
+-				 hdr->addr1, hdr->addr2,
+-				 stat->wcid, stat->pktid, stat->retry);
+-			ack_override_log++;
++			if (ack_override_log < 12) {
++				dev_info(dev->mt76.dev,
++					 "txstat %pM on %pM: hw ack_req=1 success=0 -> ACK (wcid=%u pktid=%#x retry=%u)\n",
++					 hdr->addr1, hdr->addr2,
++					 stat->wcid, stat->pktid, stat->retry);
++				ack_override_log++;
++			}
+ 		}
+ 	}
+ 
+--- a/mt76x02_util.c
++++ b/mt76x02_util.c
+@@ -227,79 +227,17 @@
+  * unicast frames on an AP vif outside the base prefix.  The master, the
+  * byte-0 static slaves, 2.4 GHz and station mode are not touched.
+  */
+-static bool mt76x02_ack_force = true;
++bool mt76x02_ack_force = true;
+ module_param_named(force_ack_status, mt76x02_ack_force, bool, 0644);
+ MODULE_PARM_DESC(force_ack_status,
+ 	"Treat an unmatched hardware ACK as success for AP vifs outside the radio base prefix (default: on)");
+ 
+-/*
+- * Alternative / diagnostic path: change the base-address byte-5 mask or the
+- * MBSS index byte instead of promoting the status.  0xff/-1 are the stock
+- * values (no write).  u2me_mask=0x07/0x00 and mbss_idx_byte=5 are the
+- * documented candidates (see the report).
+- */
+-static uint mt76x02_u2me_mask = 0xff;
+-module_param_named(u2me_mask, mt76x02_u2me_mask, uint, 0644);
+-MODULE_PARM_DESC(u2me_mask,
+-	"MT_MAC_ADDR_DW1 UNICAST_TO_ME byte-5 mask to program for out-of-prefix AP vifs (stock: 0xff)");
+-
+-static int mt76x02_mbss_idx_byte = -1;
+-module_param_named(mbss_idx_byte, mt76x02_mbss_idx_byte, int, 0644);
+-MODULE_PARM_DESC(mbss_idx_byte,
+-	"MT_MAC_BSSID_DW1 MBSS_IDX_BYTE to program for out-of-prefix AP vifs (-1: leave stock)");
+-
+-static bool mt76x02_dump_regs = true;
+-module_param_named(dump_regs, mt76x02_dump_regs, bool, 0644);
+-MODULE_PARM_DESC(dump_regs,
+-	"Dump MAC address/APC/filter registers on vif add and on out-of-prefix TX status (default: on)");
+-
+ /* Same address set as mt76x02_config_mac_addr_list(): byte 0 varies, 1..5 fixed. */
+ static bool mt76x02_addr_in_base_prefix(struct mt76x02_dev *dev, const u8 *addr)
+ {
+ 	return !memcmp(addr + 1, dev->mphy.macaddr + 1, ETH_ALEN - 1);
+ }
+ 
+-bool mt76x02_tx_needs_ack_override(struct mt76x02_dev *dev,
+-				   struct ieee80211_tx_info *info,
+-				   struct sk_buff *skb)
+-{
+-	struct ieee80211_vif *vif;
+-	struct ieee80211_hdr *hdr;
+-
+-	if (!mt76x02_ack_force || !skb)
+-		return false;
+-
+-	vif = info->control.vif;
+-	if (vif)
+-		return vif->type == NL80211_IFTYPE_AP &&
+-		       !mt76x02_addr_in_base_prefix(dev, vif->addr);
+-
+-	/*
+-	 * Some mgmt-tx paths do not leave control.vif in the status skb.
+-	 * addr2 is our own transmit address for every frame, so use it as a
+-	 * fallback for management frames only (never station data).
+-	 */
+-	hdr = (struct ieee80211_hdr *)skb->data;
+-	return ieee80211_is_mgmt(hdr->frame_control) &&
+-	       !mt76x02_addr_in_base_prefix(dev, hdr->addr2);
+-}
+-
+-static void mt76x02_dump_mac_regs(struct mt76x02_dev *dev, const char *tag,
+-				  int idx)
+-{
+-	u8 widx = MT_VIF_WCID(idx);
+-
+-	dev_info(dev->mt76.dev,
+-		 "%s idx=%d: MAC_ADDR=%08x/%08x MAC_BSSID=%08x/%08x APC[%d]=%08x/%08x RXFLTR=%08x WCID_ATTR[%u]=%08x\n",
+-		 tag, idx,
+-		 mt76_rr(dev, MT_MAC_ADDR_DW0), mt76_rr(dev, MT_MAC_ADDR_DW1),
+-		 mt76_rr(dev, MT_MAC_BSSID_DW0), mt76_rr(dev, MT_MAC_BSSID_DW1),
+-		 idx, mt76_rr(dev, MT_MAC_APC_BSSID_L(idx & 7)),
+-		 mt76_rr(dev, MT_MAC_APC_BSSID_H(idx & 7)),
+-		 mt76_rr(dev, MT_RX_FILTR_CFG),
+-		 widx, mt76_rr(dev, MT_WCID_ATTR(widx)));
+-}
+-
+ void mt76x02_configure_filter(struct ieee80211_hw *hw,
+ 			      unsigned int changed_flags,
+ 			      unsigned int *total_flags, u64 multicast)
+@@ -455,31 +393,6 @@
+ 			dev->mt76.rxfilter &= ~MT_RX_FILTR_CFG_PROMISC;
+ 			mt76_wr(dev, MT_RX_FILTR_CFG, dev->mt76.rxfilter);
+ 		}
+-
+-		/*
+-		 * The ACK-response matcher is fed by the base registers, not
+-		 * by RX_FILTR_CFG and not by APC_BSSID.  Re-program the byte-5
+-		 * compare mask / index byte only when asked to, so the stock
+-		 * path stays bit-identical.
+-		 */
+-		if (mt76x02_u2me_mask != 0xff) {
+-			mt76_rmw_field(dev, MT_MAC_ADDR_DW1,
+-				       MT_MAC_ADDR_DW1_U2ME_MASK,
+-				       mt76x02_u2me_mask);
+-			dev_info(dev->mt76.dev,
+-				 "vif %pM: UNICAST_TO_ME mask -> 0x%02x\n",
+-				 vif->addr, mt76x02_u2me_mask);
+-		}
+-		if (mt76x02_mbss_idx_byte >= 0) {
+-			mt76_rmw_field(dev, MT_MAC_BSSID_DW1,
+-				       MT_MAC_BSSID_DW1_MBSS_IDX_BYTE,
+-				       mt76x02_mbss_idx_byte);
+-			dev_info(dev->mt76.dev,
+-				 "vif %pM: MBSS_IDX_BYTE -> %d\n",
+-				 vif->addr, mt76x02_mbss_idx_byte);
+-		}
+-		if (mt76x02_dump_regs)
+-			mt76x02_dump_mac_regs(dev, "vif-add", idx);
+ 	}
+ 
+ 	mt76x02_vif_init(dev, vif, idx);
+@@ -792,12 +705,8 @@
+ 
+ 	mutex_lock(&dev->mt76.mutex);
+ 
+-	if (changed & BSS_CHANGED_BSSID) {
++	if (changed & BSS_CHANGED_BSSID)
+ 		mt76x02_mac_set_bssid(dev, mvif->idx, info->bssid);
+-		if (mt76x02_dump_regs &&
+-		    !mt76x02_addr_in_base_prefix(dev, vif->addr))
+-			mt76x02_dump_mac_regs(dev, "bssid-set", mvif->idx);
+-	}
+ 
+ 	if (changed & BSS_CHANGED_HT || changed & BSS_CHANGED_ERP_CTS_PROT)
+ 		mt76x02_mac_set_tx_protection(dev, info->use_cts_prot,
+--- a/mt76x02.h
++++ b/mt76x02.h
+@@ -187,9 +187,7 @@
+ int mt76x02_set_rts_threshold(struct ieee80211_hw *hw, u32 val);
+ void mt76x02_remove_hdr_pad(struct sk_buff *skb, int len);
+ bool mt76x02_tx_status_data(struct mt76_dev *mdev, u8 *update);
+-bool mt76x02_tx_needs_ack_override(struct mt76x02_dev *dev,
+-				   struct ieee80211_tx_info *info,
+-				   struct sk_buff *skb);
++extern bool mt76x02_ack_force;
+ void mt76x02_queue_rx_skb(struct mt76_dev *mdev, enum mt76_rxq_id q,
+ 			  struct sk_buff *skb, u32 *info);
+ void mt76x02_rx_poll_complete(struct mt76_dev *mdev, enum mt76_rxq_id q);

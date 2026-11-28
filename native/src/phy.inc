@@ -546,7 +546,18 @@ static void vap_phy_bss(FILE *f, const char *kw, const struct own_entry *e,
             fprintf(f, "\n");
         }
     }
-    fprintf(f, "ignore_broadcast_ssid=0\nap_isolate=0\n");
+    /* 0x6016 TLV 0x09 (one byte) is the manager's hide-ssid flag: 1 means
+     * the SSID must stay out of beacons and probe responses.  It is per VAP,
+     * so it is emitted in every section (2.4 multi-BSS and 5/6 GHz per-VAP
+     * alike). */
+    {
+        const uint8_t *hv = NULL;
+        uint16_t hl = 0;
+        int hidden = 0;
+        if (find_el(e->start, e->start_len, 0x09, &hv, &hl) && hl >= 1)
+            hidden = hv[0] != 0;
+        fprintf(f, "ignore_broadcast_ssid=%d\nap_isolate=0\n", hidden ? 1 : 0);
+    }
 }
 
 /* A row belongs in this phy's hostapd config when the manager has sent a
