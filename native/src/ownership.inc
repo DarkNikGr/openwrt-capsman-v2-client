@@ -80,6 +80,7 @@ struct own_entry {
     int pid;                    /* hostapd pid when owner == CAPAGENT */
     int created;                /* netdev was created by capagent */
     int active;                 /* manager sent 0x6016 for this port */
+    int retiring;               /* do not replay after interrupted 0x6017 */
     uint64_t created_at;        /* when the netdev was created (orphan grace) */
     int fail_count;             /* hostapd start backoff */
     int start_given_up;         /* bounded retries exhausted, reported */
@@ -524,19 +525,19 @@ static void own_files_remove(const char *ifname)
 
 /* ---- journal ---------------------------------------------------------- */
 
-static void own_save(void)
+static int own_save(void)
 {
     char tmp[192];
     FILE *f;
 
-    if (!g_own_dirty || !g_own_path)
-        return;
+    if (!g_own_dirty)
+        return 0;
+    if (!g_own_path)
+        return -1;
     snprintf(tmp, sizeof(tmp), "%s.tmp", g_own_path);
     f = fopen(tmp, "w");
-    if (!f) {
-        g_own_dirty = 0;
-        return;
-    }
+    if (!f)
+        return -1;
     fprintf(f, "# capagent ownership v1: port ifname ifindex pid owner "
                "created active bssid vlan freq section start\n");
     for (int i = 0; i < OWN_MAX; i++) {
@@ -544,11 +545,11 @@ static void own_save(void)
         if (!e->used || !e->ifname[0])
             continue;
         fprintf(f, "port=%04x ifname=%s ifindex=%d owner=%s pid=%d "
-                   "created=%d active=%d handed=%d app_len=%u app_hash=%08x "
+                   "created=%d active=%d retiring=%d handed=%d app_len=%u app_hash=%08x "
                    "bssid=%02x:%02x:%02x:%02x:%02x:%02x "
                    "vlan=%u freq=%u section=%s start=",
                 e->port, e->ifname, e->ifindex, own_owner_name(e->owner),
-                e->pid, e->created, e->active, e->handed_over,
+                e->pid, e->created, e->active, e->retiring, e->handed_over,
                 e->applied_len, e->applied_hash,
                 e->bssid[0], e->bssid[1], e->bssid[2],
                 e->bssid[3], e->bssid[4], e->bssid[5],
@@ -560,13 +561,45 @@ static void own_save(void)
             fputc('-', f);
         fputc('\n', f);
     }
-    fclose(f);
-    if (rename(tmp, g_own_path) != 0) {
+    int write_error = ferror(f);
+    if (fclose(f) != 0 || write_error || rename(tmp, g_own_path) != 0) {
         unlink(tmp);
         fprintf(stderr, "own: cannot update %s: %s\n",
                 g_own_path, strerror(errno));
+        return -1;
     }
     g_own_dirty = 0;
+    return 0;
+}
+
+/* Persist the entire invalidation before the first destructive operation. */
+static int own_mark_session_retiring(void)
+{
+    int marked[OWN_MAX], count = 0;
+    for (int i = 0; i < OWN_MAX; i++) {
+        struct own_entry *e = &g_own[i];
+        if (!e->used || e->owner != OWN_CAPAGENT || e->retiring)
+            continue;
+        marked[count++] = i;
+        e->ifindex = read_sysfs_int(e->ifname, "ifindex");
+        e->retiring = 1;
+    }
+    if (!count)
+        return 0;
+    g_own_dirty = 1;
+    if (own_save() == 0)
+        return 0;
+    while (count)
+        g_own[marked[--count]].retiring = 0;
+    return -1;
+}
+
+static int own_has_retiring(void)
+{
+    for (int i = 0; i < OWN_MAX; i++)
+        if (g_own[i].used && g_own[i].retiring)
+            return 1;
+    return 0;
 }
 
 static void own_load(void)
@@ -618,6 +651,8 @@ static void own_load(void)
                 tmp.created = atoi(val) ? 1 : 0;
             } else if (!strcmp(key, "active")) {
                 tmp.active = atoi(val) ? 1 : 0;
+            } else if (!strcmp(key, "retiring")) {
+                tmp.retiring = atoi(val) ? 1 : 0;
             } else if (!strcmp(key, "vlan")) {
                 tmp.vlan = (uint16_t)atoi(val);
             } else if (!strcmp(key, "freq")) {
@@ -648,9 +683,10 @@ static void own_load(void)
         memcpy(keep, e->start, sizeof(keep));
         e->owner = tmp.owner;
         e->ifindex = tmp.ifindex;
-        e->pid = tmp.pid;
+        e->pid = tmp.retiring ? 0 : tmp.pid;
         e->created = tmp.created;
         e->active = tmp.active;
+        e->retiring = tmp.retiring;
         e->vlan = tmp.vlan;
         e->freq = tmp.freq;
         memcpy(e->bssid, tmp.bssid, 6);
@@ -892,6 +928,21 @@ static void own_release(struct own_entry *e, const char *why)
     own_free(e);
 }
 
+/* A restarted process must re-check ownership before finishing a saved
+ * retirement. Do not signal a journaled PID or delete a reused ifindex. */
+static void own_resume_retirement(struct own_entry *e)
+{
+    int live = read_sysfs_int(e->ifname, "ifindex");
+    if (own_nd_has(e->ifname, NULL, 0) ||
+        (live > 0 && live != e->ifindex)) {
+        own_free(e);
+        return;
+    }
+    e->ifindex = live;
+    e->pid = own_hostapd_pid(e->ifname);
+    own_release(e, "interrupted manager retirement");
+}
+
 static void own_mirror(struct own_entry *e)
 {
     struct vap *v;
@@ -924,7 +975,7 @@ static void own_try_start(const struct cfg *c, struct own_entry *e)
     struct vap vp;
     int pid;
 
-    if (!e->active || !e->start_len || e->ifindex <= 0)
+    if (e->retiring || !e->active || !e->start_len || e->ifindex <= 0)
         return;
     if (own_forced_readonly(c))
         return;                    /* forced legacy: never spawn hostapd */
@@ -1039,6 +1090,10 @@ static void own_sync_netifd(void)
             continue;
         in = own_nd_has(e->ifname, section, sizeof(section));
         if (in) {
+            if (e->retiring) {
+                own_free(e);
+                continue;
+            }
             if (e->owner == OWN_CAPAGENT || e->owner == OWN_PENDING)
                 own_detach(e, "netifd now owns this name");
             e->owner = OWN_NETIFD;
@@ -1132,6 +1187,11 @@ static void own_reconcile(const struct cfg *c)
         int ifindex;
         if (!e->used || !e->ifname[0])
             continue;
+        if (e->retiring) {
+            if (e->owner == OWN_CAPAGENT && !own_forced_readonly(c))
+                own_resume_retirement(e);
+            continue;
+        }
         if (e->owner != OWN_CAPAGENT && e->owner != OWN_PENDING) {
             if (e->owner == OWN_FOREIGN &&
                 read_sysfs_int(e->ifname, "ifindex") <= 0) {
@@ -1262,7 +1322,7 @@ static void own_reconcile_soft(const struct cfg *c)
     for (int i = 0; i < OWN_MAX; i++) {
         struct own_entry *e = &g_own[i];
         int pid;
-        if (!e->used || e->owner != OWN_CAPAGENT || !e->ifname[0])
+        if (!e->used || e->retiring || e->owner != OWN_CAPAGENT || !e->ifname[0])
             continue;
         if (read_sysfs_int(e->ifname, "ifindex") <= 0)
             continue;
@@ -1306,6 +1366,8 @@ static int own_claim(const struct cfg *c, int phy, int vapid,
 
     state = own_probe(0);
     e = own_by_port(port);
+    if (e && e->retiring)
+        return 0;
 
     /* One row per port: once the VAP is up and its hostapd is alive, keep it.
        Re-claiming with a different preferred name used to create a second
@@ -1620,6 +1682,8 @@ static void own_note_start(const struct cfg *c, int port, const uint8_t *body,
 {
     struct own_entry *e = own_by_port((uint16_t)port);
 
+    if (e && e->retiring)
+        return;
     if ((port >> 8) >= 0 && (port >> 8) < MAX_RADIOS)
         g_phy_start_ms[port >> 8] = own_now_ms();
     if (!e)
@@ -1727,6 +1791,11 @@ static void own_restore_vaps(const struct cfg *c)
             continue;
         if (e->owner != OWN_CAPAGENT)
             continue;
+        if (e->retiring) {
+            if (state == OWN_PROBE_OK && !own_forced_readonly(c) && !wl_legacy())
+                own_resume_retirement(e);
+            continue;
+        }
         if (state == OWN_PROBE_OK && own_nd_has(e->ifname, NULL, 0)) {
             own_detach(e, "netifd owns the name at restore");
             e->owner = OWN_NETIFD;

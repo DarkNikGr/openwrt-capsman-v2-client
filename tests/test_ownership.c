@@ -416,6 +416,89 @@ static void test_agent_restart(void)
     check(g_ready > 0, "relay re-registered the VAP");
 }
 
+static void test_interrupted_retirement(void)
+{
+    printf("-- interrupted VAP retirement --\n");
+    set_nd("{}");
+    reset_all();
+    T.vap_state = OWN_RUN_DIR "/test.state";
+    FILE *journal = fopen(T.vap_state, "w");
+    if (!journal) { check(0, "created interruption journal"); return; }
+    fputs("port=0001 ifname=phy0-ap1 owner=capagent active=1 retiring=1 "
+          "bssid=02:00:00:00:00:01 start=010203\n", journal);
+    fclose(journal);
+    own_init(&T);
+    own_restore_vaps(&T);
+    check(!fake_find("phy0-ap1") && g_starts == 0,
+          "restart never resurrects a retired slave from its old START");
+    T.vap_state = NULL;
+}
+
+static void test_retirement_intent_survives_restart(void)
+{
+    printf("-- persist retirement before destructive operations --\n");
+    set_nd("{}");
+    reset_all();
+    claim_start(&T, 0, 0, "phy0-ap0");
+    claim_start(&T, 0, 1, "phy0-ap1");
+    T.vap_state = g_own_path;
+    check(own_mark_session_retiring() == 0, "persist retirement intent");
+    check(fake_find("phy0-ap0") && fake_find("phy0-ap1") && !g_deleted,
+          "intent is persisted without deleting live VAPs");
+    memset(g_own, 0, sizeof(g_own));
+    memset(g_vap, 0, sizeof(g_vap));
+    char missing[160];
+    snprintf(missing, sizeof(missing), OWN_RUN_DIR "/nd-unavailable.json");
+    unlink(missing);
+    setenv("CAPAGENT_NETIFD_STATUS", missing, 1);
+    own_init(&T);
+    own_restore_vaps(&T);
+    check(own_has_retiring() && !g_deleted,
+          "unavailable ownership probe defers retirement and readiness");
+    set_nd("{}");
+    own_restore_vaps(&T);
+    check(!own_has_retiring(), "ready for a fresh manager session after retirement");
+    check(!fake_find("phy0-ap0") && !fake_find("phy0-ap1"),
+          "both retired netdevs are removed on restore");
+    int starts = g_starts;
+    own_restore_vaps(&T);
+    check(g_starts == starts && !own_has_entry(1),
+          "subsequent restore does not replay the old slave");
+    check(claim_start(&T, 0, 1, "phy0-ap1") > 0,
+          "fresh manager session can recreate the retired port");
+    T.vap_state = NULL;
+}
+
+static void test_unwritten_retirement_leaves_live_vap(void)
+{
+    printf("-- retirement journal write failure --\n");
+    set_nd("{}");
+    reset_all();
+    claim_start(&T, 0, 1, "phy0-ap1");
+    const char *saved_path = g_own_path;
+    g_own_path = OWN_RUN_DIR "/missing/test.state";
+    check(own_mark_session_retiring() < 0, "return failure if intent cannot be saved");
+    check(own_by_port(1) && !own_by_port(1)->retiring && fake_find("phy0-ap1") && !g_deleted,
+          "failed intent neither retires nor deletes the VAP");
+    g_own_path = saved_path;
+}
+
+static void test_retiring_row_never_deletes_foreign_netdev(void)
+{
+    printf("-- retiring row whose name netifd now owns --\n");
+    set_nd("{}");
+    reset_all();
+    claim_start(&T, 0, 1, "phy0-ap1");
+    T.vap_state = g_own_path;
+    check(own_mark_session_retiring() == 0, "persist retirement intent");
+    set_nd("{\"radio0\":{\"up\":true,\"interfaces\":["
+           "{\"section\":\"new\",\"ifname\":\"phy0-ap1\"}]}}");
+    own_restore_vaps(&T);
+    check(!own_has_retiring() && g_deleted == 0 && fake_find("phy0-ap1"),
+          "netifd-owned name is dropped from the journal without deleting its netdev");
+    T.vap_state = NULL;
+}
+
 static void test_probe_unknown_then_retry(void)
 {
     char bad[160], good[160];
@@ -551,6 +634,10 @@ int main(void)
     test_mixed();
     test_netifd_takeover();
     test_agent_restart();
+    test_interrupted_retirement();
+    test_retirement_intent_survives_restart();
+    test_unwritten_retirement_leaves_live_vap();
+    test_retiring_row_never_deletes_foreign_netdev();
     test_probe_unknown_then_retry();
     test_busy_and_stale();
     test_netifd_readonly_and_forced();
