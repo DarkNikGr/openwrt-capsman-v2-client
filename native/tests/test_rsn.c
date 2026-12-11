@@ -621,6 +621,52 @@ static void case_truncation(void)
     assert(rsn_conf_write(conf, 0, &rp) == 0);
 }
 
+/* The AssocReq a station sends carries the one AKM it chose.  In a transition
+ * BSS (PSK + SAE) hostapd relays the SAE Auth but answers a PSK station's
+ * open-system Auth itself, so the CAP must still report that Auth to the
+ * manager, which drops an AssocReq from a MAC it has not seen authenticate. */
+static size_t assoc_req(uint8_t *fr, size_t n, const uint8_t *rsn, size_t rsn_len)
+{
+    static const uint8_t ssid[] = { 0x00, 0x04, 't', 'e', 's', 't' };
+    size_t len = 28;
+
+    assert(n >= len + sizeof(ssid) + rsn_len);
+    memset(fr, 0, len);                 /* fc 0x0000 = AssocReq */
+    memcpy(fr + len, ssid, sizeof(ssid));
+    len += sizeof(ssid);
+    if (rsn_len) {
+        memcpy(fr + len, rsn, rsn_len);
+        len += rsn_len;
+    }
+    return len;
+}
+
+static void case_assoc_open_auth(void)
+{
+    uint8_t fr[128];
+    size_t len;
+
+    /* hostapd answered the Auth locally: the open-system Auth is reported. */
+    len = assoc_req(fr, sizeof(fr), ie_psk, sizeof(ie_psk));
+    assert(rsn_assoc_needs_open_auth(0, fr, len));
+    assert(rsn_assoc_needs_open_auth(1, fr, len));  /* PSK station, SAE BSS */
+    len = assoc_req(fr, sizeof(fr), ie_psk_mfpr, sizeof(ie_psk_mfpr));
+    assert(rsn_assoc_needs_open_auth(1, fr, len));
+
+    /* SAE and OWE stations: hostapd already relayed their real Auth frames. */
+    len = assoc_req(fr, sizeof(fr), ie_sae, sizeof(ie_sae));
+    assert(!rsn_assoc_needs_open_auth(1, fr, len));
+    len = assoc_req(fr, sizeof(fr), ie_owe, sizeof(ie_owe));
+    assert(!rsn_assoc_needs_open_auth(1, fr, len));
+
+    /* No usable RSN IE or a short frame: the BSS-wide flag decides. */
+    len = assoc_req(fr, sizeof(fr), NULL, 0);
+    assert(!rsn_assoc_needs_open_auth(1, fr, len));
+    assert(rsn_assoc_needs_open_auth(0, fr, len));
+    assert(!rsn_assoc_needs_open_auth(1, fr, 27));
+    assert(!rsn_assoc_needs_open_auth(1, NULL, 0));
+}
+
 int main(void)
 {
     case_psk();
@@ -640,6 +686,7 @@ int main(void)
     case_blob();
     case_beacon_prot();
     case_truncation();
+    case_assoc_open_auth();
     puts("RSN decision (PSK/MFPC/MFPR/SAE/OWE/PSK256/EAP/FT): PASS");
     return 0;
 }

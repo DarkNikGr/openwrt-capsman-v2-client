@@ -145,6 +145,27 @@ static void rsn_vap_flags(const struct rsn_info *ri, int *local_owe,
     *external_auth = !*local_owe && (ri->akm_sae || ri->akm_owe);
 }
 
+/* Does the CAP have to report the open-system 802.11 Auth for this
+ * Association Request frame?  A BSS that offers SAE/OWE (vap_external_auth)
+ * has hostapd relay the real Auth frames, but in a WPA2/WPA3 transition BSS a
+ * PSK station still authenticates open-system and hostapd answers that Auth
+ * locally, so the manager would only see the AssocReq.  The AKM the station
+ * picked in its own RSN IE says which kind of Auth it used.  `fr` is the whole
+ * AssocReq frame (24-byte header, capabilities, listen interval, then IEs);
+ * without a parsable RSN IE the BSS-wide flag decides.  Only the SAE/OWE AKMs
+ * this CAP configures are recognised as relayed; any other AKM is treated as
+ * open-system. */
+static int rsn_assoc_needs_open_auth(int vap_external_auth, const uint8_t *fr,
+                                     size_t len)
+{
+    struct rsn_info ri;
+
+    if (!vap_external_auth) return 1;
+    if (!fr || len < 28) return 0;
+    rsn_parse(fr + 28, len - 28, &ri);
+    return ri.valid && !ri.akm_sae && !ri.akm_owe;
+}
+
 /* Turn a parsed IE into the hostapd decision.  sae_override is false when
  * the installed wpad lacks external_rsn_sae: then hostapd cannot suppress
  * its own SAE and the BSS must fall back to wpa=0 (the manager then still
