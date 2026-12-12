@@ -64,10 +64,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install qemu-user
+      - name: Install qemu-user and host mbedTLS development files
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-user
+          sudo apt-get install -y --no-install-recommends qemu-user libmbedtls-dev
           qemu-mipsel --version | head -n 1
 
       - name: OpenWrt 24.10.0 toolchain + mbedTLS 3.6.2 (pinned, SHA-256 verified)
