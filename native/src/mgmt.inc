@@ -3,6 +3,8 @@
  * U11 P4 (0x2018 relay), U3 monitor fallback, U11/U3 hostapd ext-auth.
  */
 
+#include "rsn_decide.h"
+
 #ifdef CAPAGENT_LAB
 static void lab_handle_mgmt(mbedtls_ssl_context *ssl, const uint8_t *f,
                             size_t len);
@@ -1533,9 +1535,11 @@ static void xm_on_mgmt(void *ctx, const struct extmux_vap *v,
            (((fr[0] >> 4) & 0xf) == 13 ? "action" : "assocreq"),
            v->port, len, freq);
     fflush(stdout);
-    /* SAE/OWE: hostapd already sent the real Auth frames.  PSK: supply the
-     * open-system Auth that hostapd kept local. */
-    if (((fr[0] >> 4) & 0xf) == 0 && (!vp || !vp->external_auth))
+    /* SAE/OWE: hostapd already sent the real Auth frames.  PSK, also a PSK
+     * station in a transition BSS: supply the open-system Auth that hostapd
+     * kept local. */
+    if (((fr[0] >> 4) & 0xf) == 0 &&
+        rsn_assoc_needs_open_auth(vp && vp->external_auth, fr, len))
         send_open_auth_2018(x->ssl, v->port, fr + 16, fr + 10, freq, width,
                             band);
     mgmt_send_2018(x->ssl, v->port, fr, len, freq, width, band, 0, "ext");
