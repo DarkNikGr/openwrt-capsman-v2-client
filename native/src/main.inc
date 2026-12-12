@@ -210,6 +210,10 @@ static int run_once(struct cfg *c)
     fflush(stdout);
     /* W34: journal repair even when ext-auth is disabled (idempotent). */
     own_restore_vaps(c);
+    if (!wl_legacy() && !own_forced_readonly(c) && own_has_retiring()) {
+        fprintf(stderr, "join: waiting for ownership probe to finish VAP retirement\n");
+        goto out;
+    }
 
     /* Test override: listen before the manager sends a create. */
     if (c->datachan && c->dc_key_len) {
@@ -599,6 +603,10 @@ static int run_once(struct cfg *c)
                  * must not stop hostapds or delete netdevs they do not own. */
                 if (c->vap_teardown != 0 && !own_forced_readonly(c) &&
                     !wl_legacy()) {
+                    if (own_mark_session_retiring() < 0) {
+                        fprintf(stderr, "0x6017: could not journal retirement; re-joining without teardown\n");
+                        break;
+                    }
                     printf("0x6017: tearing down local VAPs before re-join\n");
                     fflush(stdout);
                     for (int r = 0; r < MAX_RADIOS; r++)

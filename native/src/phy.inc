@@ -566,7 +566,7 @@ static void vap_phy_bss(FILE *f, const char *kw, const struct own_entry *e,
  * it (the OpenWrt single-hostapd-per-radio model). */
 static int vap_phy_row_cfg(const struct own_entry *e, int phy)
 {
-    return e->used && e->active && e->start_len && e->ifname[0] &&
+    return e->used && !e->retiring && e->active && e->start_len && e->ifname[0] &&
            (e->port >> 8) == phy;
 }
 
