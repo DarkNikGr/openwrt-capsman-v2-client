@@ -17,6 +17,7 @@ static struct hostapd_handle {
 } g_hostapd_handles[OWN_MAX + MAX_RADIOS];
 static size_t g_hostapd_count;
 static int g_hostapd_untracked;
+static int vap_stop_paths_gone(const struct hostapd_handle *h);
 
 static int vap_handle_exited(int fd)
 {
@@ -24,21 +25,37 @@ static int vap_handle_exited(int fd)
     return poll(&p, 1, 0) == 1 && (p.revents & POLLIN);
 }
 
+static int vap_same_stop_paths(const struct hostapd_handle *h, const char *pidfile,
+                               const struct hostapd_ctrl *ctrl)
+{
+    if (strcmp(h->pidfile, pidfile) || strcmp(h->ctrl_dir, ctrl->dir ? ctrl->dir : "") ||
+        h->count != ctrl->count)
+        return 0;
+    for (size_t i = 0; i < h->count; i++)
+        if (strcmp(h->names[i], ctrl->names[i])) return 0;
+    return 1;
+}
+
 static int vap_remember_hostapd(int fd, pid_t pid, const char *pidfile,
                                 const struct hostapd_ctrl *ctrl, int adopted)
 {
+    if (fd < 0 || strlen(pidfile) >= sizeof(g_hostapd_handles[0].pidfile) ||
+        (ctrl->dir && strlen(ctrl->dir) >= sizeof(g_hostapd_handles[0].ctrl_dir)) ||
+        ctrl->count > sizeof(ctrl->names) / sizeof(ctrl->names[0]))
+        return 0;
     for (size_t i = 0; i < g_hostapd_count;) {
-        if (vap_handle_exited(g_hostapd_handles[i].fd)) {
-            close(g_hostapd_handles[i].fd);
-            g_hostapd_handles[i] = g_hostapd_handles[--g_hostapd_count];
+        struct hostapd_handle *old = &g_hostapd_handles[i];
+        /* Keep residual paths visible at stop, but one handle suffices
+         * when a new launch takes over the same complete set of paths. */
+        if (vap_handle_exited(old->fd) &&
+            (vap_same_stop_paths(old, pidfile, ctrl) || vap_stop_paths_gone(old))) {
+            close(old->fd);
+            *old = g_hostapd_handles[--g_hostapd_count];
         } else {
             i++;
         }
     }
-    if (fd < 0 || g_hostapd_count >= sizeof(g_hostapd_handles) / sizeof(g_hostapd_handles[0]) ||
-        strlen(pidfile) >= sizeof(g_hostapd_handles[0].pidfile) ||
-        (ctrl->dir && strlen(ctrl->dir) >= sizeof(g_hostapd_handles[0].ctrl_dir)) ||
-        ctrl->count > sizeof(ctrl->names) / sizeof(ctrl->names[0]))
+    if (g_hostapd_count >= sizeof(g_hostapd_handles) / sizeof(g_hostapd_handles[0]))
         return 0;
     struct hostapd_handle *h = &g_hostapd_handles[g_hostapd_count++];
     h->fd = fd;
@@ -123,9 +140,24 @@ static int vap_adopt_hostapd(pid_t pid, const char *pidfile, const char *conf,
     if (size < 0 || size >= (int)sizeof(argv)) goto out;
     if (n != size + 1 || memcmp(buf, argv, (size_t)size + 1)) {
         size = snprintf(argv, sizeof(argv), "hostapd%c-dd%c-P%c%s%c%s", 0, 0, 0, pidfile, 0, conf);
-        if (size < 0 || size >= (int)sizeof(argv) || n != size + 1 ||
-            memcmp(buf, argv, (size_t)size + 1))
-            goto out;
+        if (size < 0 || size >= (int)sizeof(argv)) goto out;
+        if (n != size + 1 || memcmp(buf, argv, (size_t)size + 1)) {
+            /* OpenWrt may replace argv with the primary BSS's title. This
+             * is only a naming check; it never replaces the pidfd, exe,
+             * pidfile, journal policy or credential-checked control reply. */
+            size_t prefix = n >= 9 && !memcmp(buf, "hostapd: ", 9) ? 9 :
+                            n >= 6 && !memcmp(buf, "wpad: ", 6) ? 6 : 0;
+            int named = 0;
+            for (size_t i = 0; prefix && i < ctrl->count; i++) {
+                size_t len = strlen(ctrl->names[i]);
+                if ((size_t)n > prefix + len && buf[prefix + len] == '\0' &&
+                    !memcmp(buf + prefix, ctrl->names[i], len)) {
+                    named = 1;
+                    break;
+                }
+            }
+            if (!named) goto out;
+        }
     }
     /* A pidfd opened before /proc validation fences exit and PID reuse.
      * The stop path also demands a credential-checked control reply. */
@@ -264,14 +296,14 @@ static int vap_stop_hostapds(void)
     }
     for (size_t i = 0; i < g_hostapd_count; i++) {
         const struct hostapd_handle *h = &g_hostapd_handles[i];
-        if (sent[i] && vap_handle_exited(h->fd)) {
+        if (vap_handle_exited(h->fd)) {
             if (!vap_stop_paths_gone(h)) {
                 fprintf(stderr, "capagent: hostapd pid=%d exited but runtime paths remain\n", h->pid);
                 failed = 1;
             }
             /* A stopped daemon's PID is no longer a valid replay hint. Do
              * not change the BSS's active/created state or START body. */
-            for (int j = 0; j < OWN_MAX; j++) {
+            for (int j = 0; sent[i] && j < OWN_MAX; j++) {
                 struct own_entry *e = &g_own[j];
                 if (e->used && e->owner == OWN_CAPAGENT && e->pid == h->pid) {
                     e->pid = 0;

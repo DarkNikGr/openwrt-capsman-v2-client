@@ -621,11 +621,7 @@ static int vap_netdev_del(int ifindex)
  * ==================================================================== */
 
 static void vap_paths(const char *ifname, char *conf, size_t cl,
-                      char *pidf, size_t pl)
-{
-    snprintf(conf, cl, VAP_CONF_DIR "/vap-%s.conf", ifname);
-    snprintf(pidf, pl, "/var/run/vap-%s.pid", ifname);
-}
+                      char *pidf, size_t pl);
 
 static int vap_pid_alive(pid_t pid)
 {

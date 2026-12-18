@@ -393,9 +393,14 @@ read-only token and no secrets, and needs no hardware or RouterOS.
 
 | job | what runs |
 |---|---|
-| Host tests (gcc) | `make -C native extmux-test`, `tests/run-w34-tests.sh` |
+| Host tests (gcc) | `make -C native extmux-test`, `rsn-test`, `sigterm-test`, and `tests/run-w34-tests.sh` |
 | Host tests (gcc, ASan + UBSan) | the same, with `-fsanitize=address,undefined -fno-sanitize-recover=all` |
 | mipsel cross-build + qemu-mipsel tests | `make -C native check`, plus `test_extmux` built `-static` for mipsel and run under `qemu-mipsel` |
+
+`sigterm-test` uses Linux pidfds and local hostapd process/socket fixtures;
+it does not require a radio and does not run under QEMU. Both host matrix
+entries link against pinned mbedTLS 3.6.2 built for the host by
+`scripts/ci-setup-mipsel.sh --host DEST`.
 
 The mipsel job gets its inputs from `scripts/ci-setup-mipsel.sh`: the
 OpenWrt 24.10.0 ramips/mt7621 **toolchain** (GCC 13.3.0, r28427-6df0e3d02a,

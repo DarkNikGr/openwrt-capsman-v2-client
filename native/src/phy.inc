@@ -41,6 +41,13 @@ static const char *vap_run_tag(void)
     return (t && *t) ? t : "";
 }
 
+static void vap_paths(const char *ifname, char *conf, size_t cl,
+                      char *pidf, size_t pl)
+{
+    snprintf(conf, cl, VAP_CONF_DIR "/vap-%s.conf", ifname);
+    snprintf(pidf, pl, OWN_RUN_DIR "/vap-%s.pid", ifname);
+}
+
 static void vap_phy_paths(int phy, char *conf, size_t cl, char *pidf, size_t pl,
                           char *logf, size_t ll)
 {
@@ -53,11 +60,11 @@ static void vap_phy_paths(int phy, char *conf, size_t cl, char *pidf, size_t pl,
      * untagged form uses the distinct cap-phyN base. */
     if (*t) {
         snprintf(conf, cl, VAP_CONF_DIR "/cap-phy%d-%s.conf", phy, t);
-        snprintf(pidf, pl, "/var/run/vap-phy%d-%s.pid", phy, t);
+        snprintf(pidf, pl, OWN_RUN_DIR "/vap-phy%d-%s.pid", phy, t);
         snprintf(logf, ll, "/tmp/vap-phy%d-%s.log", phy, t);
     } else {
         snprintf(conf, cl, VAP_CONF_DIR "/cap-phy%d.conf", phy);
-        snprintf(pidf, pl, "/var/run/cap-phy%d.pid", phy);
+        snprintf(pidf, pl, OWN_RUN_DIR "/cap-phy%d.pid", phy);
         snprintf(logf, ll, "/tmp/vap-phy%d.log", phy);
     }
 }

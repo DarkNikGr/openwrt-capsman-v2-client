@@ -138,8 +138,11 @@ sigterm-test: tests/test_sigterm.c $(SRCS) $(HDRS)
 	    -DOWN_RUN_DIR='"run"' -DOWN_TMP_DIR='"tmp"' \
 	    -Isrc -I$(HOST_MBEDTLS_INC) -o $(W53_TEST_DIR)/test_sigterm \
 	    tests/test_sigterm.c src/extmux.c $(HOST_MBEDTLS_LIBS)
-	cd $(W53_TEST_DIR)/stop && for mode in both readiness replaced rebound stuck dirty stale adopted handshake legacy-relay unmirror-relay; do \
+	cd $(W53_TEST_DIR)/stop && for mode in both readiness replaced rebound stuck dirty pre-exited repeated-exits stale adopted rewritten-adoption handshake legacy-relay unmirror-relay; do \
 	    timeout 20 ../test_sigterm $$mode || exit; done
+	cd $(W53_TEST_DIR)/stop && for init in "$(CURDIR)/../openwrt/capagent/files/capagent.init" "$(CURDIR)/deploy/capagent.init"; do \
+	    for event in config interface manual; do \
+	        timeout 20 ../test_sigterm reload "$$init" $$event || exit; done; done
 
 clean:
 	rm -f capagent-mipsel

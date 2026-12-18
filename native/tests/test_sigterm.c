@@ -1,5 +1,6 @@
 /* Offline service-stop regression; no radio or controller is required. */
 #define _GNU_SOURCE
+#undef NDEBUG
 #include <assert.h>
 #include <sys/prctl.h>
 #include <sys/signalfd.h>
@@ -107,6 +108,79 @@ static int test_adoption(const char *dir, const char *socket_path,
     return 0;
 }
 
+/* The test subreaper stands in for PID 1 when the previous agent exits. */
+static int test_rewritten_adoption(const char *dir)
+{
+    const char *pidfile = OWN_RUN_DIR "/vap-lo.pid";
+    char path[128], journal[128];
+    snprintf(path, sizeof(path), "%s/lo", dir);
+    snprintf(journal, sizeof(journal), "%s/vaps.state", dir);
+    int ready[2];
+    assert(pipe(ready) == 0);
+    pid_t previous = fork();
+    assert(previous >= 0);
+    if (!previous) {
+        close(ready[0]);
+        pid_t child = fork();
+        assert(child >= 0);
+        if (!child) {
+            char fd[24];
+            snprintf(fd, sizeof(fd), "%d", ready[1]);
+            assert(setenv("CAP_TEST_READY_FD", fd, 1) == 0);
+            assert(setenv("CAP_TEST_REWRITE_TITLE", "1", 1) == 0);
+            execl("/proc/self/exe", "hostapd", "-P", pidfile, path, (char *)NULL);
+            _exit(127);
+        }
+        FILE *f = fopen(journal, "w");
+        assert(f && fprintf(f, "port=0100 ifname=lo ifindex=%u owner=capagent "
+                         "pid=%d active=1 created=1 start=0003000474657374\n",
+                         if_nametoindex("lo"), child) > 0 && fclose(f) == 0);
+        _exit(42);
+    }
+    close(ready[1]);
+    pid_t owner;
+    struct pollfd p = {ready[0], POLLIN, 0};
+    assert(poll(&p, 1, 4000) == 1 && read(ready[0], &owner, sizeof(owner)) == sizeof(owner));
+    close(ready[0]);
+    int status;
+    assert(waitpid(previous, &status, 0) == previous && WIFEXITED(status) && WEXITSTATUS(status) == 42);
+    pid_t agent = fork();
+    assert(agent >= 0);
+    if (!agent) {
+        assert(setenv("CAPAGENT_HOSTAPD", "/proc/self/exe", 1) == 0);
+        g_own_path = journal;
+        own_load();
+        g_own_probe_state = OWN_PROBE_OK;
+        struct cfg c = { .ext_ctrl_dir = dir };
+        /* Even a matching title and socket do not override netifd ownership. */
+        assert(nd_parse("{\"radio0\":{\"up\":true,\"interfaces\":[{\"ifname\":\"lo\"}]}}",
+                        &g_own_nd) == 0 && own_nd_has("lo", NULL, 0));
+        assert(vap_collect_adopted(&c) != 0 && !vap_tracked_hostapd(owner));
+        assert(vap_stop_hostapds() == 0 && kill(owner, 0) == 0);
+        memset(&g_own_nd, 0, sizeof(g_own_nd));
+        g_own[0].owner = OWN_NETIFD;
+        assert(vap_collect_adopted(&c) == 0 && !vap_tracked_hostapd(owner));
+        assert(vap_stop_hostapds() == 0 && kill(owner, 0) == 0);
+        g_own[0].owner = OWN_CAPAGENT;
+        if (vap_collect_adopted(&c) != 0 || !vap_tracked_hostapd(owner)) _exit(2);
+        _exit(vap_stop_hostapds() != 0 || own_save() != 0);
+    }
+    assert(waitpid(agent, &status, 0) == agent);
+    int remained = access(path, F_OK) == 0;
+    if (remained) assert(kill(owner, SIGTERM) == 0);
+    assert(waitpid(owner, NULL, 0) == owner);
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+        g_own_path = journal;
+        own_load();
+        const struct own_entry *row = own_by_port(0x0100);
+        assert(row && row->active && row->created && row->start_len == 8 && row->pid == 0);
+    }
+    assert(unlink(journal) == 0 && rmdir(dir) == 0);
+    assert(!remained && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    puts("SIGTERM releases the reparented, journal-backed hostapd with a rewritten title");
+    return 0;
+}
+
 static int test_legacy_relay(const char *dir)
 {
     struct vap v = { .used = 1, .extfd = -1, .ifname = "phy0-ap0" };
@@ -146,10 +220,72 @@ static int test_unmirror_relay(const char *dir)
     return 0;
 }
 
+static int test_repeated_exits(const char *dir)
+{
+    char path[128];
+    snprintf(path, sizeof(path), "%s/vap-phy0-ap0.pid", dir);
+    FILE *f = fopen(path, "w");
+    assert(f && fputs("stale\n", f) >= 0 && fclose(f) == 0);
+    struct hostapd_ctrl ctrl = { .dir = dir, .names = {"phy0-ap0"}, .count = 1 };
+    /* Failed launches reuse the same paths before a later reconcile
+     * clears the residue. They must not consume every tracking slot. */
+    for (size_t i = 0; i <= OWN_MAX + MAX_RADIOS; i++) {
+        pid_t child = fork();
+        assert(child >= 0);
+        if (!child) _exit(1);
+        vap_track_hostapd(child, path, &ctrl);
+        assert(waitpid(child, NULL, 0) == child);
+    }
+    assert(unlink(path) == 0);
+    assert(vap_stop_hostapds() == 0);
+    assert(rmdir(dir) == 0);
+    puts("repeated exits with the same stale paths do not exhaust stop tracking");
+    return 0;
+}
+
+/* Run the real init script with the relevant rc.common/procd dispatch
+ * boundary stubbed. A stop in the hook sends TERM to the real fixture agent. */
+static int test_init_reload(const char *init, const char *event, pid_t agent)
+{
+    char pid[24];
+    snprintf(pid, sizeof(pid), "%d", agent);
+    pid_t shell = fork();
+    assert(shell >= 0);
+    if (!shell) {
+        execl("/bin/sh", "sh", "-ec",
+              ". \"$1\"; CONF=/dev/null; agent=$2; event=$3; stopped=no; "
+              "stop() { kill -TERM \"$agent\"; stopped=yes; }; start() { :; }; "
+              "procd_add_reload_trigger() { "
+              "  if [ \"$event:$1\" = config:network ]; then reload_service; fi; }; "
+              "procd_add_reload_interface_trigger() { "
+              "  if [ \"$event:$1\" = interface:wan ]; then reload_service; fi; }; "
+              "if [ \"$event\" = manual ]; then reload_service; "
+              "elif command -v service_triggers >/dev/null; then service_triggers; fi; "
+              "[ \"$stopped\" = no ]",
+              "reload-fixture", init, pid, event, (char *)NULL);
+        _exit(127);
+    }
+    int status;
+    assert(waitpid(shell, &status, 0) == shell && WIFEXITED(status));
+    assert(WEXITSTATUS(status) <= 1);
+    return WEXITSTATUS(status) == 0;
+}
+
 int main(int argc, char **argv)
 {
-    if (!strcmp(argv[0], "hostapd"))
+    if (!strcmp(argv[0], "hostapd")) {
+        if (getenv("CAP_TEST_REWRITE_TITLE")) {
+            char path[128], pidfile[128];
+            snprintf(path, sizeof(path), "%s", argv[argc - 1]);
+            snprintf(pidfile, sizeof(pidfile), "%s", argv[argc - 2]);
+            size_t capacity = 0;
+            for (int i = 0; i < argc; i++) capacity += strlen(argv[i]) + 1;
+            memset(argv[0], 0, capacity);
+            assert(snprintf(argv[0], capacity, "hostapd: %s", strrchr(path, '/') + 1) < (int)capacity);
+            return fixture_hostapd(path, pidfile);
+        }
         return fixture_hostapd(argv[argc - 1], argv[argc - 2]);
+    }
     if (argc > 1 && !strcmp(argv[1], "readiness")) {
         int ready[2];
         assert(pipe(ready) == 0);
@@ -178,17 +314,21 @@ int main(int argc, char **argv)
     int replaced = argc > 1 && !strcmp(argv[1], "replaced");
     int rebound = argc > 1 && !strcmp(argv[1], "rebound");
     int handshake = argc > 1 && !strcmp(argv[1], "handshake");
+    int reload = argc == 4 && !strcmp(argv[1], "reload");
     int dirty = argc > 1 && !strcmp(argv[1], "dirty");
+    int pre_exited = argc > 1 && !strcmp(argv[1], "pre-exited");
     int stale = argc > 1 && !strcmp(argv[1], "stale");
     assert(prctl(PR_SET_CHILD_SUBREAPER, 1) == 0);
     char dir[] = OWN_TMP_DIR "/term.XXXXXX";
     assert(mkdtemp(dir));
+    if (argc > 1 && !strcmp(argv[1], "rewritten-adoption")) return test_rewritten_adoption(dir);
+    if (argc > 1 && !strcmp(argv[1], "repeated-exits")) return test_repeated_exits(dir);
     if (argc > 1 && !strcmp(argv[1], "legacy-relay")) return test_legacy_relay(dir);
     if (argc > 1 && !strcmp(argv[1], "unmirror-relay")) return test_unmirror_relay(dir);
     char sockets[2][128], pids[2][128], log[128], state[128], ready_env[24];
     snprintf(sockets[0], sizeof(sockets[0]), "%s/phy0-ap0", dir);
     snprintf(sockets[1], sizeof(sockets[1]), "%s/%s", dir,
-             stuck ? "stuck-phy1-ap0" : dirty ? "dirty-phy1-ap0" : "phy1-ap0");
+             stuck ? "stuck-phy1-ap0" : dirty || pre_exited ? "dirty-phy1-ap0" : "phy1-ap0");
     snprintf(log, sizeof(log), "%s/hostapd.log", dir);
     snprintf(state, sizeof(state), "%s/vaps.state", dir);
     snprintf(pids[0], sizeof(pids[0]), "%s/cap-phy0.pid", dir);
@@ -299,8 +439,22 @@ int main(int argc, char **argv)
         FILE *f = fopen(pids[1], "w");
         assert(f && fprintf(f, "%d\n", getpid()) > 0 && fclose(f) == 0);
     }
+    if (pre_exited) {
+        int fd = syscall(SYS_pidfd_open, children[1], 0);
+        struct pollfd p = { fd, POLLIN, 0 };
+        assert(fd >= 0 && kill(children[1], SIGTERM) == 0);
+        assert(poll(&p, 1, 2000) == 1 && (p.revents & POLLIN));
+        close(fd);
+        assert(access(sockets[1], F_OK) == 0 && access(pids[1], F_OK) == 0);
+    }
+    int reload_preserved = !reload || test_init_reload(argv[2], argv[3], agent);
+    if (reload && reload_preserved) {
+        for (int i = 0; i < 2; i++)
+            assert(vap_ctrl_owner(dir, strrchr(sockets[i], '/') + 1, children[i],
+                                  own_now_ms() + 250) == 1);
+    }
     uint64_t started = own_now_ms();
-    assert(kill(agent, SIGTERM) == 0);
+    if (reload_preserved) assert(kill(agent, SIGTERM) == 0);
     int status = 0;
     assert(waitpid(agent, &status, 0) == agent);
     if (events) fclose(events);
@@ -313,6 +467,7 @@ int main(int argc, char **argv)
         if (f) { if (fscanf(f, "%ld", &new_owner) != 1) new_owner = 0; fclose(f); }
     }
     int remaining = 0;
+    if (pre_exited) assert(access(pids[1], F_OK) == 0);
     for (int i = 0; i < 2; i++) {
         if (access(sockets[i], F_OK) == 0) {
             remaining |= 1 << i;
@@ -348,13 +503,15 @@ int main(int argc, char **argv)
     assert(rmdir(dir) == 0);
     assert(foreign_path_survived);
     assert(!replaced || new_owner == getpid());
-    int incomplete = stuck || replaced || rebound || dirty;
+    int incomplete = stuck || replaced || rebound || dirty || pre_exited;
     assert(remaining == (incomplete ? 2 : 0));
     assert(WIFEXITED(status) && WEXITSTATUS(status) == incomplete);
-    assert(zero_pid_rows == (stuck || replaced || rebound ? 1 : 2));
+    assert(zero_pid_rows == (stuck || replaced || rebound || pre_exited ? 1 : 2));
     assert(own_now_ms() - started < 4000);
+    assert(reload_preserved && "network or manual reload must not stop the fixture agent");
+    if (reload) printf("%s: %s reload preserved both BSS owners until explicit stop\n", argv[2], argv[3]);
     puts(stale ? "SIGTERM does not strand a direct child behind a listenerless stale socket"
-         : dirty ? "SIGTERM reports incomplete cleanup when exited hostapd leaves paths behind"
+         : dirty || pre_exited ? "SIGTERM reports incomplete cleanup when exited hostapd leaves paths behind"
          : handshake ? "SIGTERM interrupts stalled TLS handshake and stops both BSSes"
          : rebound ? "SIGTERM preserves replacement control socket and reports incomplete stop"
          : replaced ? "SIGTERM preserves replaced PID file and reports incomplete stop"
