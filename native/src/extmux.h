@@ -16,6 +16,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <net/if.h>
+#include <sys/types.h>
 
 #define EXTMUX_MAX_VAPS     16
 #define EXTMUX_MAX_SESS     128
@@ -40,6 +41,8 @@ struct extmux_vap {
     uint8_t bssid[6];
     char ifname[IF_NAMESIZE];
     int ext_fd;                     /* bound <dir>/ext-auth-<ifname>     */
+    dev_t ext_dev;
+    ino_t ext_ino;
     int ctrl_fd;                    /* bound abstract ctrl source        */
     /* one in-flight hostapd ctrl command per BSS; TX falls back to direct
      * injection instead of queuing, so EAPOL is never head-of-line blocked */

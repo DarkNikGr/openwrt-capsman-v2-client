@@ -820,6 +820,7 @@ static int parse_mac_str(const char *s, uint8_t mac[6])
 static int ext_auth_bind(struct vap *v, const char *dir)
 {
     struct sockaddr_un sa;
+    struct stat st;
     char path[128];
     int fd;
 
@@ -836,7 +837,7 @@ static int ext_auth_bind(struct vap *v, const char *dir)
     }
     if (v->extfd >= 0) return 0;
     snprintf(path, sizeof(path), "%s/ext-auth-%s", dir, v->ifname);
-    fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+    fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return -1;
     memset(&sa, 0, sizeof(sa));
     sa.sun_family = AF_UNIX;
@@ -852,6 +853,11 @@ static int ext_auth_bind(struct vap *v, const char *dir)
     fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
     v->extfd = fd;
     snprintf(v->extpath, sizeof(v->extpath), "%s", path);
+    v->ext_ino = 0;
+    if (lstat(path, &st) == 0 && S_ISSOCK(st.st_mode)) {
+        v->ext_dev = st.st_dev;
+        v->ext_ino = st.st_ino;
+    }
     printf("EXT-AUTH: bound %s rid=%d wid=%d\n", path, v->rid, v->wid);
     fflush(stdout);
     return 0;
@@ -861,15 +867,18 @@ static int ext_auth_bind(struct vap *v, const char *dir)
    makes the next hostapd bind fail with EADDRINUSE after a recreate. */
 static void ext_auth_close(struct vap *v)
 {
+    struct stat st;
     if (!v) return;
+    if (v->extfd >= 0 && v->ext_ino && v->extpath[0] &&
+        lstat(v->extpath, &st) == 0 && S_ISSOCK(st.st_mode) &&
+        st.st_dev == v->ext_dev && st.st_ino == v->ext_ino)
+        unlink(v->extpath);
     if (v->extfd >= 0) {
         close(v->extfd);
         v->extfd = -1;
     }
-    if (v->extpath[0]) {
-        unlink(v->extpath);
-        v->extpath[0] = 0;
-    }
+    v->ext_ino = 0;
+    v->extpath[0] = 0;
 }
 
 static void ext_auth_service(mbedtls_ssl_context *ssl, struct dc_ctx *dc,

@@ -509,7 +509,7 @@ static int vap_wait_ap_enabled(const char *logf, int ms)
      * maximum), but only AP-ENABLED reports success. */
     int cac = 0;
     long limit = ms;
-    for (int i = 0; i < limit / 100; i++) {
+    for (int i = 0; !g_stopping && i < limit / 100; i++) {
         FILE *f = fopen(logf, "r");
         if (f) {
             /* A -dd run writes megabytes before AP-ENABLED; scanning only

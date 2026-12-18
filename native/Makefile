@@ -127,6 +127,20 @@ datachan-test: tests/test_datachan.c src/datachan.inc src/datapath.inc
 	    -lmbedcrypto
 	$(W53_TEST_DIR)/test_datachan
 
+HOST_MBEDTLS_INC ?= /usr/include
+HOST_MBEDTLS_LIBS ?= -lmbedtls -lmbedx509 -lmbedcrypto
+
+# Linux-host regression using real child processes and Unix datagrams.
+.PHONY: sigterm-test
+sigterm-test: tests/test_sigterm.c $(SRCS) $(HDRS)
+	mkdir -p $(W53_TEST_DIR)/stop/run $(W53_TEST_DIR)/stop/tmp
+	$(HOSTCC) -O2 -Wall -Wextra -Werror -Wno-unused-parameter \
+	    -DOWN_RUN_DIR='"run"' -DOWN_TMP_DIR='"tmp"' \
+	    -Isrc -I$(HOST_MBEDTLS_INC) -o $(W53_TEST_DIR)/test_sigterm \
+	    tests/test_sigterm.c src/extmux.c $(HOST_MBEDTLS_LIBS)
+	cd $(W53_TEST_DIR)/stop && for mode in both readiness replaced rebound stuck dirty stale adopted handshake legacy-relay; do \
+	    timeout 20 ../test_sigterm $$mode || exit; done
+
 clean:
 	rm -f capagent-mipsel
 	rm -rf $(W34_TEST_DIR) $(W53_TEST_DIR)
