@@ -129,6 +129,23 @@ static int test_legacy_relay(const char *dir)
     return 0;
 }
 
+static int test_unmirror_relay(const char *dir)
+{
+    struct vap *v = &g_vap[0][0];
+    *v = (struct vap){ .used = 1, .extfd = -1, .ifname = "phy0-ap0" };
+    struct own_entry row = { .port = 0, .ifname = "phy0-ap0" };
+    assert(ext_auth_bind(v, dir) == 0);
+    char path[sizeof(v->extpath)];
+    strcpy(path, v->extpath);
+    own_unmirror(&row);
+    /* Retire while still holding the descriptor that identifies our socket. */
+    assert(v->extfd == -1 && !v->extpath[0]);
+    assert(access(path, F_OK) < 0 && errno == ENOENT);
+    assert(rmdir(dir) == 0);
+    puts("ownership detach removes only its own legacy relay binding");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (!strcmp(argv[0], "hostapd"))
@@ -167,6 +184,7 @@ int main(int argc, char **argv)
     char dir[] = OWN_TMP_DIR "/term.XXXXXX";
     assert(mkdtemp(dir));
     if (argc > 1 && !strcmp(argv[1], "legacy-relay")) return test_legacy_relay(dir);
+    if (argc > 1 && !strcmp(argv[1], "unmirror-relay")) return test_unmirror_relay(dir);
     char sockets[2][128], pids[2][128], log[128], state[128], ready_env[24];
     snprintf(sockets[0], sizeof(sockets[0]), "%s/phy0-ap0", dir);
     snprintf(sockets[1], sizeof(sockets[1]), "%s/%s", dir,
