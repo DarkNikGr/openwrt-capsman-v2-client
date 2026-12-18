@@ -11,6 +11,8 @@
 #include <stdint.h>
 #include <unistd.h>
 #include <sys/wait.h>
+#include <sys/syscall.h>
+#include <sys/select.h>
 #include <errno.h>
 #include <time.h>
 #include <getopt.h>
@@ -261,6 +263,9 @@ static void put16(uint8_t *p, uint16_t v) { p[0] = v >> 8; p[1] = v & 0xff; }
 static uint16_t rd16(const uint8_t *p) { return (uint16_t)((p[0] << 8) | p[1]); }
 static void put32(uint8_t *p, uint32_t v) { p[0]=v>>24; p[1]=v>>16; p[2]=v>>8; p[3]=v; }
 
+/* SIGTERM only requests a stop; cleanup runs on the main thread. */
+static volatile sig_atomic_t g_stopping;
+
 /* ---- modules (included in dependency order) ------------------------- */
 #include "src/util.inc"   /* TLV/hex/sysfs helpers, join/NEWPHY builders */
 #include "src/cert.inc"   /* 0x76 CSR enrolment, 0x77/0x78, CA pinning (W16) */
@@ -274,6 +279,7 @@ static void put32(uint8_t *p, uint32_t v) { p[0]=v>>24; p[1]=v>>16; p[2]=v>>8; p
 #include "src/mlme.inc"   /* W36: in-CAP MLME for one VAP (no hostapd) */
 #include "src/vap.inc"    /* manager-driven VAP creation + hostapd (0x500b/0x6016) */
 #include "src/ownership.inc"   /* W34 netdev ownership: netifd vs capagent */
+#include "src/service_stop.inc" /* planned hostapd shutdown */
 #include "src/phy.inc"    /* one hostapd per phy, every VAP as a bss= section */
 #include "src/discovery.inc"   /* manager discovery and MAC/ifname resolution */
 #include "src/stats.inc"   /* 0x200e signal + 0x2015 counters/rates */

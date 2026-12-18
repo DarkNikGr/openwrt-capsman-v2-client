@@ -172,23 +172,10 @@ start_service() {
 	start_instance "" "${RUN_TAG:-}" 0 "$@"
 }
 
-service_triggers() {
-	procd_add_reload_trigger "network"
-
-	# Wake the agent as soon as the interface that carries the manager comes
-	# up (or changes address), instead of waiting for the next retry.
-	local iface
-	iface="$(sed -n 's/^WAIT_IF=//p' "$CONF" 2>/dev/null | head -n1)"
-	[ -n "$iface" ] || \
-		iface="$(sed -n 's/^DISCOVERY_INTERFACES=//p' "$CONF" 2>/dev/null | head -n1 | awk '{print $1}')"
-	[ -n "$iface" ] || iface=wan
-	procd_add_reload_interface_trigger "$iface"
-}
-
 reload_service() {
-	# A reload means "drop the session and re-discover".  There is no SIGHUP
-	# handler yet, so do a clean stop/start: run_once() rebuilds all state
-	# from scratch anyway.
-	stop
-	start
+	# Let the agent retry discovery on connection loss. Neither a network
+	# event nor a manual reload should terminate healthy BSSes. Keep this
+	# hook to avoid rc.common falling back to start with changed arguments.
+	# Use an explicit restart to apply changes to the service configuration.
+	:
 }

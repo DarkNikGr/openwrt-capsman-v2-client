@@ -185,6 +185,7 @@ struct extmux_vap *extmux_vap_by_ifname(struct extmux *m, const char *ifname)
 static int bind_ext_socket(struct extmux *m, struct extmux_vap *v)
 {
     struct sockaddr_un sa;
+    struct stat st;
     char path[256];
     int fd, n;
 
@@ -193,7 +194,7 @@ static int bind_ext_socket(struct extmux *m, struct extmux_vap *v)
         mlog(m, "extmux: ext path too long for %s", v->ifname);
         return -1;
     }
-    fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+    fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0)
         return -1;
     memset(&sa, 0, sizeof(sa));
@@ -208,9 +209,14 @@ static int bind_ext_socket(struct extmux *m, struct extmux_vap *v)
         return -1;
     }
     chmod(path, 0660);
+    v->ext_ino = 0;
+    if (lstat(path, &st) == 0 && S_ISSOCK(st.st_mode)) {
+        v->ext_dev = st.st_dev;
+        v->ext_ino = st.st_ino;
+    }
 
     /* One abstract source address per VAP so hostapd's reply is routable. */
-    v->ctrl_fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+    v->ctrl_fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (v->ctrl_fd >= 0) {
         struct sockaddr_un src;
         char aname[64];
@@ -310,10 +316,23 @@ int extmux_vap_ensure(struct extmux *m, uint16_t port, const char *ifname,
     return 0;
 }
 
-int extmux_del_vap(struct extmux *m, uint16_t port)
-{    struct extmux_vap *v = extmux_vap_by_port(m, port);
+static void close_ext_socket(struct extmux *m, struct extmux_vap *v)
+{
     char path[256];
+    struct stat st;
+    snprintf(path, sizeof(path), "%s/ext-auth-%s", m->ext_dir, v->ifname);
+    if (v->ext_fd >= 0) {
+        if (v->ext_ino && lstat(path, &st) == 0 && S_ISSOCK(st.st_mode) &&
+            st.st_dev == v->ext_dev && st.st_ino == v->ext_ino)
+            unlink(path);
+        close(v->ext_fd);
+    }
+    if (v->ctrl_fd >= 0) close(v->ctrl_fd);
+}
 
+int extmux_del_vap(struct extmux *m, uint16_t port)
+{
+    struct extmux_vap *v = extmux_vap_by_port(m, port);
     if (!v)
         return -1;
     for (int i = 0; i < EXTMUX_MAX_SESS; i++)
@@ -321,12 +340,7 @@ int extmux_del_vap(struct extmux *m, uint16_t port)
             m->sess[i].used = 0;
             m->st.sessions--;
         }
-    if (v->ext_fd >= 0)
-        close(v->ext_fd);
-    if (v->ctrl_fd >= 0)
-        close(v->ctrl_fd);
-    snprintf(path, sizeof(path), "%s/ext-auth-%s", m->ext_dir, v->ifname);
-    unlink(path);
+    close_ext_socket(m, v);
     v->used = 0;
     if (m->st.vaps)
         m->st.vaps--;
@@ -857,15 +871,7 @@ void extmux_free(struct extmux *m)
         return;
     for (int i = 0; i < EXTMUX_MAX_VAPS; i++) {
         struct extmux_vap *v = &m->vap[i];
-        char path[256];
-        if (!v->used)
-            continue;
-        if (v->ext_fd >= 0)
-            close(v->ext_fd);
-        if (v->ctrl_fd >= 0)
-            close(v->ctrl_fd);
-        snprintf(path, sizeof(path), "%s/ext-auth-%s", m->ext_dir, v->ifname);
-        unlink(path);
+        if (v->used) close_ext_socket(m, v);
     }
     free(m);
 }

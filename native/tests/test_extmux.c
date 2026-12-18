@@ -342,12 +342,37 @@ static void test_authz_fallback(void)
     remove(dir);
 }
 
+static void test_free_keeps_replacement(void)
+{
+    char dir[] = "/tmp/extmux-test-XXXXXX";
+    char path[256], owned[256];
+    struct fake foreign;
+    if (!mkdtemp(dir)) { failures++; return; }
+    struct extmux *m = extmux_new(dir, dir, NULL);
+    CHECK(m != NULL, "extmux_new");
+    CHECK(extmux_add_vap(m, 0, "wlanA", 7, NULL) == 0, "add first VAP");
+    CHECK(extmux_add_vap(m, 1, "wlanB", 8, NULL) == 0, "add second VAP");
+    CHECK(fake_open(&foreign, dir, "ext-auth-wlanA", "OK\n") == 0, "replace live path");
+    extmux_free(m);
+    snprintf(path, sizeof(path), "%s/ext-auth-wlanA", dir);
+    snprintf(owned, sizeof(owned), "%s/ext-auth-wlanB", dir);
+    int replaced_exists = access(path, F_OK) == 0;
+    int owned_gone = access(owned, F_OK) != 0;
+    close(foreign.fd);
+    unlink(path);
+    unlink(owned);
+    rmdir(dir);
+    CHECK(replaced_exists, "free preserved the foreign replacement");
+    CHECK(owned_gone, "free released the still-owned socket");
+}
+
 int main(void)
 {
     test_bare_command();
     test_ensure_rebind();
     test_reject_fallback();
     test_authz_fallback();
+    test_free_keeps_replacement();
     if (failures) {
         printf("extmux-test: %d failure(s)\n", failures);
         return 1;

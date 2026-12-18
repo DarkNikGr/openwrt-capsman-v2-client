@@ -28,7 +28,7 @@ static int discover_manager(const char *iface, int port, char *out, size_t outle
 
     struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
     time_t end = time(NULL) + 3;
-    while (time(NULL) < end) {
+    while (!g_stopping && time(NULL) < end) {
         if (poll(&pfd, 1, 500) <= 0) continue;
         struct sockaddr_in src;
         socklen_t sl = sizeof(src);
@@ -109,20 +109,29 @@ static int net_connect_timeout(mbedtls_net_context *fd, const char *host,
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
     rc = getaddrinfo(host, port, &hints, &res);
-    if (rc != 0) {
+    if (rc != 0 || g_stopping) {
+        if (rc == 0) freeaddrinfo(res);
         errno = EADDRNOTAVAIL;
         return -1;
     }
-    for (ai = res; ai; ai = ai->ai_next) {
+    for (ai = res; ai && !g_stopping; ai = ai->ai_next) {
         int s = socket(ai->ai_family, ai->ai_socktype | SOCK_CLOEXEC,
                        ai->ai_protocol);
         if (s < 0) continue;
         int fl = fcntl(s, F_GETFL, 0);
-        fcntl(s, F_SETFL, fl | O_NONBLOCK);
+        if (fl < 0 || fcntl(s, F_SETFL, fl | O_NONBLOCK) < 0) { close(s); continue; }
         rc = connect(s, ai->ai_addr, ai->ai_addrlen);
         if (rc != 0 && errno == EINPROGRESS) {
             struct pollfd p = { .fd = s, .events = POLLOUT, .revents = 0 };
-            rc = poll(&p, 1, ms);
+            /* Slice the wait: a TERM between the flag check and poll() would
+             * otherwise cost the whole connect timeout. */
+            rc = 0;
+            for (int left = ms; left > 0 && !g_stopping && rc == 0;) {
+                int slice = left < 200 ? left : 200;
+                rc = poll(&p, 1, slice);
+                if (rc < 0 && errno == EINTR) rc = 0;
+                left -= slice;
+            }
             if (rc > 0) {
                 int err = 0;
                 socklen_t el = sizeof(err);
@@ -136,12 +145,7 @@ static int net_connect_timeout(mbedtls_net_context *fd, const char *host,
         } else if (rc != 0) {
             rc = -1;
         }
-        if (rc == 0) {
-            struct timeval tv = { .tv_sec = 10, .tv_usec = 0 };
-            fcntl(s, F_SETFL, fl);
-            /* Bound every blocking read/write of the handshake too. */
-            setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-            setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        if (rc == 0 && !g_stopping) {
             fd->fd = s;
             freeaddrinfo(res);
             return 0;
@@ -150,6 +154,35 @@ static int net_connect_timeout(mbedtls_net_context *fd, const char *host,
     }
     freeaddrinfo(res);
     return -1;
+}
+
+/* Retain the ten-second I/O budget, but return to the main thread promptly
+ * on TERM even if it arrived just before waiting for nonblocking I/O. */
+static int tls_io_ready(void *ctx, short events)
+{
+    struct pollfd p = { .fd = ((mbedtls_net_context *)ctx)->fd, .events = events };
+    uint64_t end = own_now_ms() + 10000;
+    while (!g_stopping) {
+        uint64_t now = own_now_ms();
+        if (now >= end) return MBEDTLS_ERR_SSL_TIMEOUT;
+        int ms = end - now < 200 ? (int)(end - now) : 200;
+        int r = poll(&p, 1, ms);
+        if (r < 0 && errno != EINTR) return MBEDTLS_ERR_NET_POLL_FAILED;
+        if (r > 0 && !g_stopping) return 0;
+    }
+    return MBEDTLS_ERR_NET_CONN_RESET;
+}
+
+static int tls_read_stop(void *ctx, unsigned char *buf, size_t len)
+{
+    int r = tls_io_ready(ctx, POLLIN);
+    return r ? r : mbedtls_net_recv(ctx, buf, len);
+}
+
+static int tls_write_stop(void *ctx, const unsigned char *buf, size_t len)
+{
+    int r = tls_io_ready(ctx, POLLOUT);
+    return r ? r : mbedtls_net_send(ctx, buf, len);
 }
 
 static int connect_tls(mbedtls_net_context *fd, mbedtls_ssl_context *ssl,
@@ -259,7 +292,7 @@ static int connect_tls(mbedtls_net_context *fd, mbedtls_ssl_context *ssl,
     } else {
         mbedtls_ssl_set_hostname(ssl, c->manager);
     }
-    mbedtls_ssl_set_bio(ssl, fd, mbedtls_net_send, mbedtls_net_recv, NULL);
+    mbedtls_ssl_set_bio(ssl, fd, tls_write_stop, tls_read_stop, NULL);
 
     time_t hs_end = time(NULL) + 15;
     while ((r = mbedtls_ssl_handshake(ssl)) != 0) {

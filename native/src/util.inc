@@ -68,6 +68,7 @@ static int read_exact(mbedtls_ssl_context *ssl, int fd, uint8_t *buf, size_t len
 {
     size_t got = 0;
     while (got < len) {
+        if (g_stopping) return -1;
         if (mbedtls_ssl_get_bytes_avail(ssl) == 0) {
             struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
             int pr = poll(&pfd, 1, 1000);

@@ -111,8 +111,10 @@ static int run_once(struct cfg *c)
      * W33: re-read the ownership policy first; the whole session's
      * netdev/hostapd behaviour depends on it. */
     wl_classify(c);
+    if (g_stopping) goto out;
     cap_reset_session();
     c->manager = choose_manager(c, mgr, sizeof(mgr));
+    if (g_stopping) goto out;
     if (!c->manager || !*c->manager) {
         fprintf(stderr, "capagent: no manager available; retrying\n");
         return -1;
@@ -154,6 +156,7 @@ static int run_once(struct cfg *c)
     bootstrap = need_enroll;
     if (connect_tls(&fd, &ssl, &conf, &ent, &ctr, &crt, &pk, c,
                     bootstrap, &verify_failed) != 0) {
+        if (g_stopping) goto out;
         if (!bootstrap && !c->no_enroll && !c->dont_verify && verify_failed) {
             fprintf(stderr, "cert: manager certificate does not verify with "
                             "%s; manager CA changed, re-enrolling\n",
@@ -175,6 +178,7 @@ static int run_once(struct cfg *c)
             goto out;
         }
     }
+    if (g_stopping) goto out;
     if (!bootstrap) g_cert_fail_streak = 0;   /* steady-state mTLS works */
 
     if (bootstrap) {
@@ -258,7 +262,7 @@ static int run_once(struct cfg *c)
         goto out;
     }
 #endif
-    for (;;) {
+    while (!g_stopping) {
         struct pollfd pfd[64];
         int nfd = 0, tls_i, nl_i = -1, dci = -1;
         int dp_first = -1, dp_count = 0, ext_any = 0;
@@ -320,6 +324,7 @@ static int run_once(struct cfg *c)
             break;
         }
 
+        if (g_stopping) break;
         if (nl_i >= 0 && (pfd[nl_i].revents & POLLNVAL)) {
             close(g_nl_evt_fd);
             g_nl_evt_fd = -1;
@@ -639,7 +644,7 @@ out:
     if (have_newpk) mbedtls_pk_free(&newpk);
     g_cert_pk = NULL;
     g_cert_enrolling = 0;
-    mbedtls_ssl_close_notify(&ssl);
+    if (!g_stopping) mbedtls_ssl_close_notify(&ssl);
     mbedtls_net_free(&fd);
     mbedtls_ssl_free(&ssl);
     mbedtls_ssl_config_free(&conf);
@@ -705,6 +710,24 @@ static void usage(const char *p)
         "  --selftest-pmap IFACE[,OLD]  verify stale port->ifindex refresh, exit\n"
         "  --version                    print the version and exit\n",
         p);
+}
+
+static void cap_request_stop(int sig)
+{
+    (void)sig;
+    g_stopping = 1;
+}
+
+/* Check the flag and enter backoff atomically with respect to SIGTERM. */
+static void cap_reconnect_pause(int seconds)
+{
+    sigset_t term, old;
+    struct timespec delay = { .tv_sec = seconds };
+    sigemptyset(&term);
+    sigaddset(&term, SIGTERM);
+    if (sigprocmask(SIG_BLOCK, &term, &old) < 0) return;
+    if (!g_stopping) pselect(0, NULL, NULL, NULL, &delay, &old);
+    sigprocmask(SIG_SETMASK, &old, NULL);
 }
 
 int main(int argc, char **argv)
@@ -948,6 +971,9 @@ int main(int argc, char **argv)
         free(spec);
         return got == live ? 0 : 1;
     }
+    struct sigaction stop = { .sa_handler = cap_request_stop };
+    sigemptyset(&stop.sa_mask);
+    if (sigaction(SIGTERM, &stop, NULL) < 0) return 1;
     if (c.nradios == 0) resolve_phy_macs(&c);
     if (c.nradios == 0) {
         fprintf(stderr, "no valid radio MACs\n");
@@ -959,8 +985,9 @@ int main(int argc, char **argv)
     /* W14: discovery and session setup are per attempt; run_once() owns both
      * so an early failure (no WAN lease yet) is never permanent. */
     c.manager_spec = c.manager;
-    for (;;) {
+    while (!g_stopping) {
         run_once(&c);
+        if (g_stopping) break;
         /* W34: keep repairing our netdevs even while the manager is away. */
         own_service(&c);
         /* W43: certificate failures back off (5 s doubling to 60 s). */
@@ -970,7 +997,12 @@ int main(int argc, char **argv)
                     delay, g_cert_fail_streak);
         else
             fprintf(stderr, "reconnect in %ds\n", delay);
-        sleep(delay);
+        cap_reconnect_pause(delay);
     }
-    return 0;
+    int failed = vap_collect_adopted(&c);
+    if (vap_stop_hostapds() < 0) failed = 1;
+    for (int r = 0; r < MAX_RADIOS; r++)
+        for (int w = 0; w < 16; w++)
+            if (g_vap[r][w].extpath[0]) ext_auth_close(&g_vap[r][w]);
+    return own_save() < 0 || failed;
 }
