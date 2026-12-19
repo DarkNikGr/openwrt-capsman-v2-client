@@ -432,7 +432,8 @@ static int vapid_for(int phy, const uint8_t mac[6])
     /* A registry row may exist without a g_vmap allocation (reconnect or a
        create whose reply was lost): the MAC still owns that id. */
     for (int i = 0; i < 16; i++)
-        if (g_vap[r][i].used && !memcmp(g_vap[r][i].bssid, mac, 6)) {
+        if (!g_vmap[r][i].used && g_vap[r][i].used &&
+            !memcmp(g_vap[r][i].bssid, mac, 6)) {
             vapid_claim(phy, i, mac);
             return i;
         }
@@ -562,12 +563,11 @@ static void createvap_response(mbedtls_ssl_context *ssl, const uint8_t hdr[10],
             fflush(stderr);
             return;
         }
+        /* vapid_for returns a free slot, or rebinds a restored VAP that has
+         * the same BSSID but no session allocation yet (agent restart or
+         * crash adoption).  That BSS is live and already ours: keep it
+         * instead of tearing it down because g_vmap was empty. */
         vp = &g_vap[phy % MAX_RADIOS][vapid];
-        if (vp->used) {
-            /* g_vmap and g_vap disagreed: clean the old owner first. */
-            vap_destroy((phy << 8) | vapid, c);
-            vapid_claim(phy, vapid, mac);
-        }
     }
     if (!vp) return;
     uint8_t bssid[6];

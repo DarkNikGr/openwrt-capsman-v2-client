@@ -7,8 +7,8 @@
 #   make -C native $(scripts/ci-setup-mipsel.sh ~/cap-ci) check        # locally
 #
 # Every download is checked against the SHA-256 pinned below before it is
-# unpacked.  stdout carries only the TOOLCHAIN=, MBEDTLS= and STAGING_DIR=
-# assignments for native/Makefile; progress goes to stderr.  A re-run with
+# unpacked.  stdout carries only the TOOLCHAIN=, MBEDTLS=, HOST_MBEDTLS=
+# and STAGING_DIR= assignments for native/Makefile; progress goes to stderr.  A re-run with
 # the same DEST reuses what is already unpacked there without re-verifying;
 # delete DEST to start clean.  DEST must not contain spaces.
 set -eu
@@ -77,7 +77,21 @@ for lib in libmbedtls.a libmbedx509.a libmbedcrypto.a; do
     [ -f "$MBEDTLS/library/$lib" ] || die "mbedTLS build did not produce $lib"
 done
 
+# createvap-restored-test builds capagent.c for the host, which needs the same
+# mbedTLS 3.x there; Ubuntu 24.04 packages 2.28.
+HOST_MBEDTLS=$DEST/host/mbedtls-$MBEDTLS_VER
+if [ ! -f "$HOST_MBEDTLS/library/libmbedcrypto.a" ]; then
+    echo "== mbedTLS $MBEDTLS_VER (static, host)" >&2
+    mkdir -p "$DEST/host"
+    fetch "$MBEDTLS_URL" "$MBEDTLS_SHA256" "$HOST_MBEDTLS.tar.bz2"
+    rm -rf "$HOST_MBEDTLS"
+    tar -xjf "$HOST_MBEDTLS.tar.bz2" -C "$DEST/host"
+    rm -f "$HOST_MBEDTLS.tar.bz2"
+    make -C "$HOST_MBEDTLS" -j"$(nproc)" lib >&2
+fi
+
 "${CROSS}gcc" --version | head -n 1 >&2
 echo "TOOLCHAIN=$TC_ROOT/bin"
 echo "MBEDTLS=$MBEDTLS"
+echo "HOST_MBEDTLS=$HOST_MBEDTLS"
 echo "STAGING_DIR=$STAGING_DIR"

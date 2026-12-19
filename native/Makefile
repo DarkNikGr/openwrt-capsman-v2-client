@@ -72,7 +72,7 @@ w34-tests:
 	    -o $(W34_TEST_DIR)/test_netifd_status ../tests/test_netifd_status.c
 	$(QEMU) $(W34_TEST_DIR)/test_netifd_status
 
-check: capagent-mipsel w34-tests extmux-test iw-freq-test rsn-test datachan-test chan-desc-test chan6-test
+check: capagent-mipsel w34-tests extmux-test iw-freq-test rsn-test datachan-test chan-desc-test chan6-test createvap-restored-test
 	$(QEMU) ./capagent-mipsel --crypto-selftest
 	$(QEMU) ./capagent-mipsel --selftest-policy
 	@got=$$($(QEMU) ./capagent-mipsel --version | awk '{print $$2}'); \
@@ -127,8 +127,26 @@ datachan-test: tests/test_datachan.c src/datachan.inc src/datapath.inc
 	    -lmbedcrypto
 	$(W53_TEST_DIR)/test_datachan
 
+# Host test: the production translation unit with the sysfs reads, TLS write
+# and nl80211 family lookup stubbed (no radio, kernel object or manager).
+# Needs mbedTLS 3.x for the host: a built source tree in HOST_MBEDTLS (as
+# scripts/ci-setup-mipsel.sh provides), or the system's headers and libraries.
+ifneq ($(HOST_MBEDTLS),)
+HOST_MBEDTLS_INC ?= $(HOST_MBEDTLS)/include
+HOST_MBEDTLS_LIBS ?= $(addprefix $(HOST_MBEDTLS)/library/,libmbedtls.a libmbedx509.a libmbedcrypto.a)
+endif
+HOST_MBEDTLS_INC ?= /usr/include
+HOST_MBEDTLS_LIBS ?= -lmbedtls -lmbedx509 -lmbedcrypto
+
+createvap-restored-test: tests/test_createvap_restored.c $(SRCS) $(HDRS)
+	mkdir -p $(W53_TEST_DIR)
+	$(HOSTCC) -O2 -Wall -Wextra -Werror -Wno-unused-parameter -Isrc \
+	    -I$(HOST_MBEDTLS_INC) -o $(W53_TEST_DIR)/test_createvap_restored \
+	    tests/test_createvap_restored.c src/extmux.c $(HOST_MBEDTLS_LIBS)
+	$(W53_TEST_DIR)/test_createvap_restored
+
 clean:
 	rm -f capagent-mipsel
 	rm -rf $(W34_TEST_DIR) $(W53_TEST_DIR)
 
-.PHONY: all check clean w34-tests extmux-test iw-freq-test rsn-test datachan-test chan-desc-test chan6-test
+.PHONY: all check clean w34-tests extmux-test iw-freq-test rsn-test datachan-test chan-desc-test chan6-test createvap-restored-test
