@@ -570,6 +570,17 @@ static int vap_phy_row_cfg(const struct own_entry *e, int phy)
            (e->port >> 8) == phy;
 }
 
+static int vap_phy_master(int phy)
+{
+    int master = -1;
+    for (int i = 0; i < OWN_MAX; i++) {
+        if (vap_phy_row_cfg(&g_own[i], phy) &&
+            (master < 0 || g_own[i].port < g_own[master].port))
+            master = i;
+    }
+    return master;
+}
+
 static int vap_dbg_phy(void)
 {
     return getenv("CAPAGENT_DBG_PHY") || getenv("CAPAGENT_DBG_OWN");
@@ -762,6 +773,38 @@ static uint32_t vap_pervap_cfg_hash(const struct own_entry *e,
     return h ? h : 1u;
 }
 
+/* The body hash covers START, but not out-of-band row fields or the
+ * channel inherited from the master. Keep this proof separate from the
+ * in-process idempotency fingerprints. */
+static uint32_t vap_replay_context(const struct own_entry *e,
+                                   const struct own_entry *chan, int per_vap)
+{
+    uint32_t h = vap_chan_ctx_hash(chan);
+    h = (h ^ (per_vap != 0)) * 16777619u;
+    h = (h ^ chan->port) * 16777619u;
+    h = (h ^ e->vlan) * 16777619u;
+    for (int i = 0; i < 6; i++)
+        h = (h ^ e->bssid[i]) * 16777619u;
+    return h ? h : 1u;
+}
+
+static uint32_t vap_replay_cfg_hash(const struct own_entry *e)
+{
+    int phy = e->port >> 8;
+    if (phy >= MAX_RADIOS) return 0;
+    int master = vap_phy_master(phy);
+    if (master < 0) return 0;
+    const struct own_entry *chan = &g_own[master];
+    int per_vap = vap_pervap_wanted(phy);
+    if (chan->owner != OWN_CAPAGENT ||
+        e->handed_over != (!per_vap && e != chan) ||
+        e->applied_to.context != vap_replay_context(e, chan, per_vap) ||
+        e->pid != (per_vap ? vap_pervap_pid(e->ifname) : vap_phy_pid(phy)))
+        return 0;
+    return per_vap ? vap_pervap_cfg_hash(e, chan)
+                   : own_cfg_hash(e->start, e->start_len);
+}
+
 static int vap_pervap_in_rows(const char *name, struct own_entry **rows, int n)
 {
     for (int i = 0; i < n; i++)
@@ -820,7 +863,7 @@ static int vap_phy_apply_per_vap(int phy, const struct cfg *c)
 {
     struct own_entry *rows[OWN_MAX];
     struct own_entry *chan;
-    int n = 0, master = -1, ok = 0, failed = 0, anylive = 0;
+    int n = 0, master = vap_phy_master(phy), ok = 0, failed = 0, anylive = 0;
     int rp = real_phy(phy);
     static uint64_t last_start_ms[16];
 
@@ -828,8 +871,6 @@ static int vap_phy_apply_per_vap(int phy, const struct cfg *c)
         struct own_entry *e = &g_own[i];
         if (!vap_phy_row_cfg(e, phy)) continue;
         rows[n++] = e;
-        if (master < 0 || (e->port & 0xff) < (g_own[master].port & 0xff))
-            master = i;
         if (vap_pervap_pid(e->ifname) > 0) anylive = 1;
     }
     if (!n || master < 0) return -1;
@@ -960,9 +1001,8 @@ static int vap_phy_apply_per_vap(int phy, const struct cfg *c)
         e->retry_at = 0;
         e->start_given_up = 0;
         e->ifindex = if_nametoindex(e->ifname);
-        e->applied_len = e->start_len;
-        e->applied_hash = own_body_hash(e->start, e->start_len);
-        e->applied_cfg_hash = vap_pervap_cfg_hash(e, chan);
+        own_mark_applied(e, vap_pervap_cfg_hash(e, chan),
+                         vap_replay_context(e, chan, 1));
         if (e->ifindex > 0) own_mirror(e);
         cap_vap_refresh(phy, e->port & 0xff, e->ifindex, e->ifname, e->bssid,
                         c);
@@ -1069,13 +1109,11 @@ static int vap_phy_apply(int phy, const struct cfg *c)
      * model.  Static `bss=` setup always issues NL80211_CMD_NEW_INTERFACE for
      * a secondary, so leaving our netdev in place only makes hostapd delete
      * and re-create it behind our back (the -23 churn). */
-    int n = 0, master = -1;
+    int n = 0, master = vap_phy_master(phy);
     for (int i = 0; i < OWN_MAX; i++) {
         struct own_entry *e = &g_own[i];
         if (!vap_phy_row_cfg(e, phy)) continue;
         n++;
-        if (master < 0 || (e->port & 0xff) < (g_own[master].port & 0xff))
-            master = i;
     }
     if (vap_dbg_phy()) {
         printf("dbg-phy: phy%d apply entered n=%d master=%d\n", phy, n, master);
@@ -1337,9 +1375,8 @@ static int vap_phy_apply(int phy, const struct cfg *c)
             e->fail_count = 0;
             e->retry_at = 0;
             e->ifindex = if_nametoindex(e->ifname);
-            e->applied_len = e->start_len;
-            e->applied_hash = own_body_hash(e->start, e->start_len);
-            e->applied_cfg_hash = own_cfg_hash(e->start, e->start_len);
+            own_mark_applied(e, own_cfg_hash(e->start, e->start_len),
+                             vap_replay_context(e, &g_own[master], 0));
             if (e->ifindex > 0) own_mirror(e);
             /* The relay must follow the netdev hostapd created: a stale
              * ifindex makes 0x201c/0x2019 TX fail with -EINVAL and the BSS
