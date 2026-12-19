@@ -186,6 +186,7 @@ Properties and costs:
 | `native/capagent.c` | TLS client, NEWPHY/VAP/channel, datachan codec, EAPOL/key install, stats, lab harness |
 | `native/deploy/capagent.init` | procd unit; maps conf to flags |
 | `native/deploy/capagent.conf` | runtime config (`APPLY`, `DATACHAN`, identity, MACs) |
+| `openwrt/capagent/files/capagent-preflight` | wait-and-exec wrapper the packaged init runs (phy, netifd, WAN lease, hostapd socket); install to `/usr/sbin/` for a manual deploy |
 | `docs/FINDINGS.md` | wire reference |
 | `docs/ARCHITECTURE.md` | this document |
 

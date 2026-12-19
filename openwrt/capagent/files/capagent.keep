@@ -1,0 +1,3 @@
+# CAPsMAN CAP state: enrolled client certificates/keys, CA, identity map and
+# conf.  Without this, sysupgrade (no -n) re-enrols as a new CAP.
+/etc/cap/
