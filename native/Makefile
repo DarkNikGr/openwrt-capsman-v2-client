@@ -129,7 +129,12 @@ datachan-test: tests/test_datachan.c src/datachan.inc src/datapath.inc
 
 # Host test: the production translation unit with the sysfs reads, TLS write
 # and nl80211 family lookup stubbed (no radio, kernel object or manager).
-# Needs host mbedTLS headers and libraries (libmbedtls-dev).
+# Needs mbedTLS 3.x for the host: a built source tree in HOST_MBEDTLS (as
+# scripts/ci-setup-mipsel.sh provides), or the system's headers and libraries.
+ifneq ($(HOST_MBEDTLS),)
+HOST_MBEDTLS_INC ?= $(HOST_MBEDTLS)/include
+HOST_MBEDTLS_LIBS ?= $(addprefix $(HOST_MBEDTLS)/library/,libmbedtls.a libmbedx509.a libmbedcrypto.a)
+endif
 HOST_MBEDTLS_INC ?= /usr/include
 HOST_MBEDTLS_LIBS ?= -lmbedtls -lmbedx509 -lmbedcrypto
 
