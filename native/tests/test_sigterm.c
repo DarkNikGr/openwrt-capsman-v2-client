@@ -162,6 +162,16 @@ static int test_rewritten_adoption(const char *dir)
         assert(vap_collect_adopted(&c) == 0 && !vap_tracked_hostapd(owner));
         assert(vap_stop_hostapds() == 0 && kill(owner, 0) == 0);
         g_own[0].owner = OWN_CAPAGENT;
+        /* A netifd BSS elsewhere makes the session coarse-legacy, but it
+         * does not change who owns this journaled row. */
+        assert(nd_parse("{\"radio1\":{\"up\":true,\"interfaces\":[{\"ifname\":\"phy1-ap0\"}]}}",
+                        &g_own_nd) == 0 && own_nd_has("phy1-ap0", NULL, 0) &&
+               !own_nd_has("lo", NULL, 0));
+        g_wl_legacy = 1;
+        /* An explicitly forced read-only mode still refuses. */
+        c.wireless_mode = 1;
+        assert(vap_collect_adopted(&c) != 0 && !vap_tracked_hostapd(owner));
+        c.wireless_mode = -1;
         if (vap_collect_adopted(&c) != 0 || !vap_tracked_hostapd(owner)) _exit(2);
         _exit(vap_stop_hostapds() != 0 || own_save() != 0);
     }

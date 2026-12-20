@@ -1111,7 +1111,7 @@ static int vap_collect_adopted(const struct cfg *c)
             continue;
         int phy = e->port >> 8;
         if (g_own_probe_state != OWN_PROBE_OK || own_forced_readonly(c) ||
-            wl_legacy() || phy >= MAX_RADIOS || !vap_phy_row_cfg(e, phy) ||
+            phy >= MAX_RADIOS || !vap_phy_row_cfg(e, phy) ||
             own_nd_has(e->ifname, NULL, 0) || e->ifindex <= 0 ||
             if_nametoindex(e->ifname) != (unsigned)e->ifindex) {
             failed = 1;

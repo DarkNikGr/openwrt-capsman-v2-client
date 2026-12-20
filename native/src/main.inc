@@ -999,6 +999,10 @@ int main(int argc, char **argv)
             fprintf(stderr, "reconnect in %ds\n", delay);
         cap_reconnect_pause(delay);
     }
+    /* vap_collect_adopted() decides per row from the netifd view, which can
+     * be stale (a legacy session does not refresh it periodically): look again right before
+     * the stop.  A failed probe fails closed. */
+    own_probe(1);
     int failed = vap_collect_adopted(&c);
     if (vap_stop_hostapds() < 0) failed = 1;
     for (int r = 0; r < MAX_RADIOS; r++)

@@ -68,8 +68,10 @@ static const char *wl_mode_name(void)
     return g_wl_legacy ? "legacy" : "own";
 }
 
-/* Read-only in legacy mode.  Every netdev / hostapd / UCI side effect in
-   this agent must be behind this predicate. */
+/* Coarse session predicate: legacy means netifd owns at least one BSS, or
+   legacy was forced or a wireless config file lists a wifi-iface.  It gates UCI apply,
+   reconcile and phy apply; whether an existing journaled hostapd is ours is
+   decided per row (see vap_collect_adopted()). */
 static int wl_legacy(void) { return g_wl_legacy; }
 static int wl_own(void)    { return !g_wl_legacy; }
 
