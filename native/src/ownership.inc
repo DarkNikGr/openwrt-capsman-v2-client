@@ -873,7 +873,7 @@ static void own_unmirror(const struct own_entry *e)
         if (v->ifindex > 0)
             dp_del_ifindex(v->ifindex);
         v->used = 0;
-        if (v->extfd >= 0) { close(v->extfd); v->extfd = -1; }
+        ext_auth_close(v);
         v->l2fd = -1;
     }
     if (g_extmux && e->port != 0xffff)

@@ -522,6 +522,12 @@ The packaged init script also honours `CAP_ADDR`, `DISCOVERY_INTERFACES`,
 `CA_CERT`, `CAPS_MAN_CERT_CN`, `LOCK_TO_CAPS_MAN`, `SLAVES_DATAPATH`,
 `MACS`, `SERIAL`, `A1`, `E70`, `A7`.
 
+Network configuration and interface events do not restart capagent. It
+rediscovers the manager on its normal reconnect schedule if the session is
+lost. `/etc/init.d/capagent reload` leaves the running service unchanged; use
+`/etc/init.d/capagent restart` to apply changes to `capagent.conf` or
+`identities.conf`. An explicit stop or restart can interrupt CAP-owned BSSes.
+
 `APPLY=yes` only acts when the manager sends an optional `0x77` configuration
 tree; stock RouterOS 7.25.1 does not. The SSID/RSN in `0x6016` is received and
 acked but does not contain the passphrase. Use the boot-pull fallback (or a

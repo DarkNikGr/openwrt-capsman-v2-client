@@ -55,6 +55,14 @@ jobs:
       - name: W34 ownership + netifd status (tests/run-w34-tests.sh)
         run: tests/run-w34-tests.sh
 
+      - name: Pinned mbedTLS 3.6.2 for the Linux host
+        run: scripts/ci-setup-mipsel.sh --host "$RUNNER_TEMP/mbedtls" >> "$GITHUB_ENV"
+
+      - name: Owned hostapd lifecycle (make sigterm-test)
+        run: |
+          make -C native sigterm-test HOSTCC="$CC" HOST_MBEDTLS_INC="$MBEDTLS/include" \
+              HOST_MBEDTLS_LIBS="-no-pie $MBEDTLS/library/libmbedtls.a $MBEDTLS/library/libmbedx509.a $MBEDTLS/library/libmbedcrypto.a"
+
   mipsel:
     name: mipsel cross-build + qemu-mipsel tests (make check)
     runs-on: ubuntu-24.04

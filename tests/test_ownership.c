@@ -180,6 +180,10 @@ static void extmux_del_vap(void *m, uint16_t port)
 }
 static void pmap_del(int port) { (void)port; }
 static void dp_del_ifindex(int ifindex) { (void)ifindex; }
+static void ext_auth_close(struct vap *v)
+{
+    if (v->extfd >= 0) { close(v->extfd); v->extfd = -1; }
+}
 static size_t parse_hex(const char *s, uint8_t *out, size_t max)
 {
     size_t n = 0;

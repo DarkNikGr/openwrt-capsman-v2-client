@@ -41,6 +41,13 @@ static const char *vap_run_tag(void)
     return (t && *t) ? t : "";
 }
 
+static void vap_paths(const char *ifname, char *conf, size_t cl,
+                      char *pidf, size_t pl)
+{
+    snprintf(conf, cl, VAP_CONF_DIR "/vap-%s.conf", ifname);
+    snprintf(pidf, pl, OWN_RUN_DIR "/vap-%s.pid", ifname);
+}
+
 static void vap_phy_paths(int phy, char *conf, size_t cl, char *pidf, size_t pl,
                           char *logf, size_t ll)
 {
@@ -53,11 +60,11 @@ static void vap_phy_paths(int phy, char *conf, size_t cl, char *pidf, size_t pl,
      * untagged form uses the distinct cap-phyN base. */
     if (*t) {
         snprintf(conf, cl, VAP_CONF_DIR "/cap-phy%d-%s.conf", phy, t);
-        snprintf(pidf, pl, "/var/run/vap-phy%d-%s.pid", phy, t);
+        snprintf(pidf, pl, OWN_RUN_DIR "/vap-phy%d-%s.pid", phy, t);
         snprintf(logf, ll, "/tmp/vap-phy%d-%s.log", phy, t);
     } else {
         snprintf(conf, cl, VAP_CONF_DIR "/cap-phy%d.conf", phy);
-        snprintf(pidf, pl, "/var/run/cap-phy%d.pid", phy);
+        snprintf(pidf, pl, OWN_RUN_DIR "/cap-phy%d.pid", phy);
         snprintf(logf, ll, "/tmp/vap-phy%d.log", phy);
     }
 }
@@ -709,10 +716,25 @@ static int vap_pervap_prepare(int phy, struct own_entry *e)
 }
 
 static pid_t vap_pervap_fork(const char *conf, const char *pidf,
-                             const char *logf)
+                             const char *logf, const struct hostapd_ctrl *ctrl)
 {
+    sigset_t term, old;
+    sigemptyset(&term);
+    sigaddset(&term, SIGTERM);
+    if (sigprocmask(SIG_BLOCK, &term, &old) < 0) return -1;
+    if (g_stopping || sigpending(&term) < 0 || sigismember(&term, SIGTERM)) {
+        sigprocmask(SIG_SETMASK, &old, NULL);
+        errno = EINTR;
+        return -1;
+    }
     pid_t pid = fork();
-    if (pid != 0) return pid;
+    if (pid != 0) {
+        if (pid > 0) vap_track_hostapd(pid, pidf, ctrl);
+        sigprocmask(SIG_SETMASK, &old, NULL);
+        return pid;
+    }
+    signal(SIGTERM, SIG_DFL);
+    sigprocmask(SIG_SETMASK, &old, NULL);
     int fd = open(logf, O_CREAT | O_WRONLY | O_TRUNC, 0600);
     if (fd >= 0) { dup2(fd, 1); dup2(fd, 2); close(fd); }
     if (getenv("CAPAGENT_HOSTAPD_DEBUG"))
@@ -904,6 +926,7 @@ static int vap_phy_apply_per_vap(int phy, const struct cfg *c)
                 usleep((useconds_t)wait * 1000);
             }
         }
+        if (g_stopping) return -1;
         if (vap_pervap_prepare(phy, e) <= 0) {
             printf("vap: phy%d: %s could not be prepared\n", phy, e->ifname);
             fflush(stdout);
@@ -920,10 +943,14 @@ static int vap_phy_apply_per_vap(int phy, const struct cfg *c)
         fclose(f);
         unlink(pidf);
         last_start_ms[r0] = own_now_ms();
-        pid_t pid = vap_pervap_fork(conf, pidf, logf);
+        struct hostapd_ctrl ctrl = {
+            .dir = c->ext_ctrl_dir ? c->ext_ctrl_dir : c->ext_auth_dir,
+            .names = {e->ifname}, .count = 1,
+        };
+        pid_t pid = vap_pervap_fork(conf, pidf, logf, &ctrl);
         if (pid < 0) { failed++; continue; }
         int st = 0, reaped = 0;
-        for (int i = 0; i < 40; i++) {
+        for (int i = 0; !g_stopping && i < 40; i++) {
             pid_t r = waitpid(pid, &st, WNOHANG);
             if (r == pid) { reaped = 1; break; }
             if (r < 0) break;
@@ -938,6 +965,7 @@ static int vap_phy_apply_per_vap(int phy, const struct cfg *c)
             continue;
         }
         int ready = vap_wait_ap_enabled(logf, 15000);
+        if (g_stopping) return -1; /* the planned stop owns this child now */
         pid_t hp = vap_pervap_pid(e->ifname);
         if (hp <= 0) {
             int wst = 0;
@@ -1028,6 +1056,63 @@ static int vap_phy_apply_per_vap(int phy, const struct cfg *c)
                                        : -1);
 }
 
+/* Ordinary reconnect may adopt a surviving daemon for availability. Stop
+ * requires stronger evidence than that liveness decision. Enumerate only
+ * live CAP-owned rows, not the process table or the global hostapd socket. */
+static int vap_collect_adopted(const struct cfg *c)
+{
+    int failed = 0;
+    const char *dir = c->ext_ctrl_dir ? c->ext_ctrl_dir : c->ext_auth_dir;
+    for (int i = 0; i < OWN_MAX; i++) {
+        const struct own_entry *e = &g_own[i];
+        pid_t pid = e->pid;
+        if (!e->used || e->owner != OWN_CAPAGENT || !own_pid_alive(pid) ||
+            vap_tracked_hostapd(pid))
+            continue;
+        int phy = e->port >> 8;
+        if (g_own_probe_state != OWN_PROBE_OK || own_forced_readonly(c) ||
+            wl_legacy() || phy >= MAX_RADIOS || !vap_phy_row_cfg(e, phy) ||
+            own_nd_has(e->ifname, NULL, 0) || e->ifindex <= 0 ||
+            if_nametoindex(e->ifname) != (unsigned)e->ifindex) {
+            failed = 1;
+            continue;
+        }
+
+        char conf[128], pidf[128], logf[128];
+        struct hostapd_ctrl ctrl = { .dir = dir, .names = {e->ifname}, .count = 1 };
+        vap_paths(e->ifname, conf, sizeof(conf), pidf, sizeof(pidf));
+        if (vap_adopt_hostapd(pid, pidf, conf, &ctrl)) continue;
+
+        /* One hostapd can own several BSSes. Prove the full group before
+         * signalling it, including any row netifd now claims. */
+        ctrl.count = 0;
+        int conflict = 0;
+        for (int j = 0; j < OWN_MAX; j++) {
+            const struct own_entry *r = &g_own[j];
+            if (!r->used || (r->port >> 8) != phy) continue;
+            if (r->owner == OWN_NETIFD || own_nd_has(r->ifname, NULL, 0)) {
+                conflict = 1;
+                break;
+            }
+            if (!vap_phy_row_cfg(r, phy)) continue;
+            if (r->owner != OWN_CAPAGENT || r->pid != pid || r->ifindex <= 0 ||
+                if_nametoindex(r->ifname) != (unsigned)r->ifindex ||
+                ctrl.count == sizeof(ctrl.names) / sizeof(ctrl.names[0])) {
+                conflict = 1;
+                break;
+            }
+            ctrl.names[ctrl.count++] = r->ifname;
+        }
+        vap_phy_paths(phy, conf, sizeof(conf), pidf, sizeof(pidf), logf, sizeof(logf));
+        if (conflict || !vap_adopt_hostapd(pid, pidf, conf, &ctrl)) {
+            fprintf(stderr, "capagent: cannot prove adopted hostapd ownership for %s\n",
+                    e->ifname);
+            failed = 1;
+        }
+    }
+    return failed;
+}
+
 /* (Re)start the single hostapd for this phy with every journaled VAP. */
 static int vap_phy_apply(int phy, const struct cfg *c)
 {
@@ -1036,7 +1121,7 @@ static int vap_phy_apply(int phy, const struct cfg *c)
     uint64_t now0;
 
     if (phy < 0 || phy >= MAX_RADIOS) return -1;
-    if (wl_legacy()) return -1;
+    if (g_stopping || wl_legacy()) return -1;
 
     /* Solo (one identity, several logical radios on one real phy) starts one
      * hostapd per logical radio in a burst.  The driver/hostapd needs the
@@ -1056,6 +1141,7 @@ static int vap_phy_apply(int phy, const struct cfg *c)
         usleep((useconds_t)wait * 1000);
         now0 = own_now_ms();
     }
+    if (g_stopping) return -1;
     if (rp0 >= 0 && rp0 < 16)
         real_apply_ms[rp0] = now0;
 
@@ -1259,9 +1345,13 @@ static int vap_phy_apply(int phy, const struct cfg *c)
     if (!f) return -1;
     vap_phy_logger(f);
     int first = 1;
+    struct hostapd_ctrl owners = { .dir = c->ext_ctrl_dir ? c->ext_ctrl_dir : c->ext_auth_dir };
     for (int i = 0; i < OWN_MAX; i++) {
         struct own_entry *e = &g_own[i];
         if (!vap_phy_row_cfg(e, phy)) continue;
+        if (owners.count < sizeof(owners.names) / sizeof(owners.names[0]))
+            owners.names[owners.count] = e->ifname;
+        owners.count++;
         char ctrl[128];
         snprintf(ctrl, sizeof(ctrl), "/var/run/hostapd/%s", e->ifname);
         unlink(ctrl);
@@ -1273,26 +1363,11 @@ static int vap_phy_apply(int phy, const struct cfg *c)
     }
     fclose(f);
 
-    pid_t pid = fork();
-    if (pid == 0) {
-        int fd = open(logf, O_CREAT | O_WRONLY | O_TRUNC, 0600);
-        if (fd >= 0) { dup2(fd, 1); dup2(fd, 2); close(fd); }
-        if (getenv("CAPAGENT_HOSTAPD_DEBUG"))
-            execl(hostapd_exe_path(), "hostapd", "-dd", "-P", pidf, conf,
-                  (char *)NULL);
-        else
-            /* No -B: hostapd stays our direct child, so (a) its pid is the one
-             * fork() returned instead of a pid file that -B writes late or
-             * leaves empty, and (b) it cannot be reparented and die on its
-             * own after AP-ENABLED (that was the restart loop). */
-            execl(hostapd_exe_path(), "hostapd", "-P", pidf, conf,
-                  (char *)NULL);
-        _exit(127);
-    }
+    pid_t pid = vap_pervap_fork(conf, pidf, logf, &owners);
     if (pid < 0) return -1;
 
     int st = 0, reaped = 0;
-    for (int i = 0; i < 40; i++) {
+    for (int i = 0; !g_stopping && i < 40; i++) {
         pid_t r = waitpid(pid, &st, WNOHANG);
         if (r == pid) { reaped = 1; break; }
         if (r < 0) break;
@@ -1305,6 +1380,7 @@ static int vap_phy_apply(int phy, const struct cfg *c)
         return -1;
     }
     int ready = vap_wait_ap_enabled(logf, 15000);
+    if (g_stopping) return -1;
     pid_t hp = vap_phy_pid(phy);
     if (hp <= 0) {
         int wst = 0;
