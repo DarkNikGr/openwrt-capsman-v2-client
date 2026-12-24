@@ -46,6 +46,12 @@ static int g_next_ifindex = 10;
 static int g_created, g_deleted, g_starts, g_stops, g_ready;
 static int g_create_fail;
 static int g_pid_alive[4096];
+static unsigned g_pid_generation;
+
+static uint64_t own_pid_start_ticks(int pid)
+{
+    return pid > 0 && pid < 4096 && g_pid_alive[pid] ? pid + g_pid_generation : 0;
+}
 
 static int fake_kill(pid_t pid, int sig)
 {
@@ -180,6 +186,10 @@ static void extmux_del_vap(void *m, uint16_t port)
 }
 static void pmap_del(int port) { (void)port; }
 static void dp_del_ifindex(int ifindex) { (void)ifindex; }
+static void ext_auth_close(struct vap *v)
+{
+    if (v->extfd >= 0) { close(v->extfd); v->extfd = -1; }
+}
 static size_t parse_hex(const char *s, uint8_t *out, size_t max)
 {
     size_t n = 0;
@@ -212,12 +222,29 @@ static void ap_ifname(char *out, size_t n, int phy, int vapid)
 
 #include "ownership.inc"
 
+/* The journal seam uses the real owner/START/tuple checks. Stand in for
+ * phy.inc's mode-specific PID lookup and applied channel fingerprint. */
+static uint32_t test_replay_context(const struct own_entry *e)
+{
+    const struct own_entry *master = own_by_port(e->port & 0xff00);
+    return master ? master->freq : 0;
+}
+
+static uint32_t vap_replay_cfg_hash(const struct own_entry *e)
+{
+    if (e->applied_to.context != test_replay_context(e) ||
+        e->pid != own_hostapd_pid(e->ifname))
+        return 0;
+    return own_cfg_hash(e->start, e->start_len);
+}
+
 /* Mirrors the bookkeeping at the end of the real vap_phy_apply(). */
 static void test_mark_applied(int phy)
 {
     for (int i = 0; i < OWN_MAX; i++) {
         struct own_entry *e = &g_own[i];
-        if (e->used && (e->port >> 8) == phy && e->start_len) {
+        if (e->used && e->owner == OWN_CAPAGENT && !e->retiring &&
+            e->active && (e->port >> 8) == phy && e->start_len) {
             e->applied_len = e->start_len;
             e->pid = (int)g_test_phy_pid;
             e->handed_over = 1;
@@ -242,6 +269,8 @@ static void reset_all(void)
     memset(g_vap, 0, sizeof(g_vap));
     memset(g_net, 0, sizeof(g_net));
     memset(g_pid_alive, 0, sizeof(g_pid_alive));
+    g_pid_generation = 0;
+    g_test_phy_pid = 0;
     memset(&g_own_nd, 0, sizeof(g_own_nd));
     g_extmux = NULL;
     g_next_ifindex = 10;
@@ -414,6 +443,128 @@ static void test_agent_restart(void)
     check(g_starts == before, "no second hostapd on the same BSS");
     check(g_created == 1, "no duplicate netdev");
     check(g_ready > 0, "relay re-registered the VAP");
+}
+
+enum replay_case { REPLAY_HEALTHY, REPLAY_PENDING, REPLAY_STALE, REPLAY_NETIFD,
+                   REPLAY_PID_REUSED, REPLAY_LEGACY, REPLAY_PROBE_FAILED };
+
+/* The ownership machine is real. Apply is a test double; count rebuild
+ * requests, not physical BSS continuity. */
+static void test_applied_replay(int per_vap, enum replay_case scenario)
+{
+    uint8_t body[] = {0, 3, 0, 4, 'a', 'p', '-', '0'};
+    int phy = per_vap, base = phy << 8, idx[4], pid[4];
+    reset_all();
+    set_nd("{}");
+    own_init(&T);
+    g_test_phy_pid = per_vap ? 0 : 2100;
+    for (int w = 0; w < 4; w++) {
+        char name[32], path[128];
+        int managed = 0;
+        struct vap v = {.freq = per_vap ? 5180 : 2412,
+                        .bssid = {2, 0, 0, 0, phy, w}};
+        if (own_claim(&T, phy, w, NULL, v.bssid, name, sizeof(name),
+                      &idx[w], &managed) <= 0 || !managed) {
+            check(0, "claim replay fixture BSS");
+            return;
+        }
+        struct own_entry *e = own_by_port(base + w);
+        pid[w] = per_vap ? 2101 + w : 2100;
+        body[7] = '0' + w;
+        own_note_start(&T, base + w, body, sizeof(body), &v, idx[w], 0);
+        e->pid = pid[w];
+        g_pid_alive[pid[w]] = 1;
+        own_mark_applied(e, own_cfg_hash(body, sizeof(body)), test_replay_context(e));
+        e->handed_over = !per_vap && w != 0;
+        if (per_vap) {
+            snprintf(path, sizeof(path), OWN_RUN_DIR "/vap-%s.pid", name);
+            FILE *f = fopen(path, "w");
+            if (!f) { perror(path); exit(2); }
+            fprintf(f, "%d\n", pid[w]);
+            if (fclose(f) != 0) exit(2);
+        }
+    }
+    check(own_save() == 0, "save applied replay fixture");
+    own_restore_vaps(&T);
+    own_service(&T);
+    int stayed = 1;
+    for (int w = 0; w < 4; w++) {
+        body[7] = '0' + w;
+        own_note_start(&T, base + w, body, sizeof(body), NULL, idx[w], 1);
+        struct own_entry *e = own_by_port(base + w);
+        stayed &= e && e->owner == OWN_CAPAGENT && e->pid == pid[w] &&
+                  e->ifindex == idx[w];
+    }
+    check(stayed && g_starts == 0, per_vap ? "5 GHz unchanged reconnect keeps all BSSes"
+                                          : "2.4 GHz unchanged reconnect keeps all BSSes");
+
+    if (scenario == REPLAY_PENDING) {
+        body[7] = 'p';
+        /* The latest desired START is journaled, but never applied. */
+        own_note_start(&T, base, body, sizeof(body), NULL, idx[0], 0);
+        check(own_save() == 0, "save pending desired START");
+    } else if (scenario == REPLAY_STALE) {
+        struct own_entry *e = own_by_port(base);
+        fake_find(e->ifname)->ifindex = g_next_ifindex++;
+    } else if (scenario == REPLAY_PID_REUSED) {
+        g_pid_generation += 1000; /* same PID, different process start time */
+    } else if (scenario == REPLAY_LEGACY) {
+        /* A journal written before app_identity existed. */
+        char *buf = malloc(1 << 16);
+        FILE *f = fopen(g_own_path, "r");
+        size_t n = f ? fread(buf, 1, (1 << 16) - 1, f) : 0;
+        if (f) fclose(f);
+        buf[n] = 0;
+        f = fopen(g_own_path, "w");
+        for (char *l = strtok(buf, "\n"); l; l = strtok(NULL, "\n")) {
+            char *k = strstr(l, " app_identity=");
+            char *nx = k ? strchr(k + 1, ' ') : NULL;
+            if (k && nx) memmove(k, nx, strlen(nx) + 1);
+            fprintf(f, "%s\n", l);
+        }
+        fclose(f);
+        free(buf);
+    } else if (scenario == REPLAY_PROBE_FAILED) {
+        unlink(getenv("CAPAGENT_NETIFD_STATUS")); /* ownership unknown */
+    } else if (scenario == REPLAY_NETIFD) {
+        set_nd("{\"radio0\":{\"up\":true,\"interfaces\":[{\"ifname\":\"phy0-ap0\"}]}}");
+    }
+    memset(g_own, 0, sizeof(g_own));
+    memset(g_vap, 0, sizeof(g_vap));
+    own_init(&T);
+    own_restore_vaps(&T);
+    if (scenario != REPLAY_HEALTHY) {
+        struct own_entry *e = own_by_port(base);
+        check(e && e->applied_len == 0 && !e->handed_over,
+              "pending, stale or netifd-owned BSS does not inherit applied state");
+        if (scenario == REPLAY_NETIFD)
+            check(e && e->owner == OWN_NETIFD && g_deleted == 0,
+                  "replay does not claim or delete a netifd interface");
+        else if (scenario == REPLAY_PROBE_FAILED) {
+            /* Reconcile already defers while netifd ownership is unknown. */
+            own_service(&T);
+            check(g_starts == 0 && g_deleted == 0,
+                  "unknown netifd ownership neither applies nor deletes");
+        } else {
+            own_service(&T);
+            check(g_starts > 0, "unverified applied state takes existing recovery path");
+        }
+        return;
+    }
+    own_service(&T); /* no new manager START */
+    stayed = 1;
+    for (int w = 0; w < 4; w++) {
+        struct own_entry *e = own_by_port(base + w);
+        stayed &= e && e->owner == OWN_CAPAGENT && e->pid == pid[w] &&
+                  e->ifindex == idx[w] && e->handed_over == (!per_vap && w != 0);
+    }
+    check(stayed && g_starts == 0, per_vap ? "5 GHz cold replay makes no Apply before START"
+                                          : "2.4 GHz cold replay makes no Apply before START");
+
+    int before = g_starts;
+    body[7] = 'x';
+    own_note_start(&T, base, body, sizeof(body), NULL, idx[0], 1);
+    check(g_starts == before + 1, "changed profile after replay requests Apply");
 }
 
 static void test_interrupted_retirement(void)
@@ -634,6 +785,14 @@ int main(void)
     test_mixed();
     test_netifd_takeover();
     test_agent_restart();
+    test_applied_replay(0, REPLAY_HEALTHY);
+    test_applied_replay(1, REPLAY_HEALTHY);
+    test_applied_replay(0, REPLAY_PENDING);
+    test_applied_replay(1, REPLAY_STALE);
+    test_applied_replay(0, REPLAY_NETIFD);
+    test_applied_replay(1, REPLAY_PID_REUSED);
+    test_applied_replay(0, REPLAY_LEGACY);
+    test_applied_replay(1, REPLAY_PROBE_FAILED);
     test_interrupted_retirement();
     test_retirement_intent_survives_restart();
     test_unwritten_retirement_leaves_live_vap();

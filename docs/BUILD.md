@@ -393,15 +393,19 @@ read-only token and no secrets, and needs no hardware or RouterOS.
 
 | job | what runs |
 |---|---|
-| Host tests (gcc) | `make -C native extmux-test`, `tests/run-w34-tests.sh` |
+| Host tests (gcc) | `make -C native extmux-test`, `rsn-test`, `sigterm-test`, and `tests/run-w34-tests.sh` |
 | Host tests (gcc, ASan + UBSan) | the same, with `-fsanitize=address,undefined -fno-sanitize-recover=all` |
 | mipsel cross-build + qemu-mipsel tests | `make -C native check`, plus `test_extmux` built `-static` for mipsel and run under `qemu-mipsel` |
+
+`sigterm-test` uses Linux pidfds and local hostapd process/socket fixtures;
+it does not require a radio and does not run under QEMU. Both host matrix
+entries link against pinned mbedTLS 3.6.2 built for the host by
+`scripts/ci-setup-mipsel.sh --host DEST`.
 
 The mipsel job gets its inputs from `scripts/ci-setup-mipsel.sh`: the
 OpenWrt 24.10.0 ramips/mt7621 **toolchain** (GCC 13.3.0, r28427-6df0e3d02a,
 44 MB; the same release as the SDK in §1) and mbedTLS 3.6.2 built with its
-default config (which has `MBEDTLS_CCM_C`), once for mipsel and once for the
-host (`HOST_MBEDTLS`, used by `createvap-restored-test`).  The mbedTLS input is the official
+default config (which has `MBEDTLS_CCM_C`).  The mbedTLS input is the official
 release asset `mbedtls-3.6.2.tar.bz2` (`8b54fb9b…`), not the GitHub tag
 archive pinned in §1 (`a3c95977…`); both are 3.6.2.  Both downloads are
 checked against SHA-256 values pinned in the script.  CI does not compare the

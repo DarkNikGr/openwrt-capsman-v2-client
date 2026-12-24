@@ -67,6 +67,8 @@ struct vap {
        hostapd_fail counts bounded start retries so a broken profile cannot
        spawn a daemon every second forever. */
     char extpath[128];
+    dev_t ext_dev;
+    ino_t ext_ino;
     int own_netdev;
     int hostapd_started;
     int hostapd_pid;
