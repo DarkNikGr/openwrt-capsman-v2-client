@@ -52,6 +52,8 @@ define Package/capagent/install
 	$(INSTALL_BIN) $(CAPAGENT_BIN) $(1)/usr/sbin/capagent
 	$(INSTALL_DIR) $(1)/etc/init.d
 	$(INSTALL_BIN) ./files/capagent.init $(1)/etc/init.d/capagent
+	# wait-and-exec wrapper: init.d/capagent runs it only when it is installed
+	$(INSTALL_BIN) ./files/capagent-preflight $(1)/usr/sbin/capagent-preflight
 	$(INSTALL_DIR) $(1)/etc/cap
 	$(INSTALL_CONF) ./files/capagent.conf $(1)/etc/cap/capagent.conf
 	$(INSTALL_CONF) ./files/capagent-solo.conf $(1)/etc/cap/capagent-solo.conf.example
@@ -62,6 +64,9 @@ define Package/capagent/install
 		$(INSTALL_BIN) "$(MULTI_CAP)" $(1)/usr/sbin/multi-cap.sh; \
 	fi
 	$(INSTALL_CONF) ./files/identities.conf.example $(1)/etc/cap/identities.conf.example
+	# sysupgrade (without -n) keeps the enrolled certificates and identity map
+	$(INSTALL_DIR) $(1)/lib/upgrade/keep.d
+	$(INSTALL_DATA) ./files/capagent.keep $(1)/lib/upgrade/keep.d/capagent
 	# first-boot zone for the on-cap VLAN bridges (br-vlan*), and the DHCP
 	# option 138 request that makes MANAGER=auto work on a clean image
 	$(INSTALL_DIR) $(1)/etc/uci-defaults
