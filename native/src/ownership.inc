@@ -72,6 +72,12 @@
 #define OWN_FOREIGN   3
 #define OWN_PENDING   4
 
+struct own_applied_identity {
+    uint64_t start_ticks;       /* /proc/<pid>/stat, field 22 */
+    uint32_t context;           /* hostapd layout and effective channel */
+    int pid, ifindex;            /* tuple at successful Apply, not adoption */
+};
+
 struct own_entry {
     int used;
     int owner;
@@ -97,10 +103,13 @@ struct own_entry {
     uint32_t applied_hash;      /* body hash in the live phy config */
     uint32_t applied_cfg_hash;  /* hash of the configuration-relevant TLVs */
     uint16_t applied_len;       /* 0 = not in the live config */
+    struct own_applied_identity applied_to;
     uint8_t start[OWN_START_MAX];
 };
 
+static uint32_t own_body_hash(const uint8_t *b, uint16_t n);
 static uint32_t own_cfg_hash(const uint8_t *b, uint16_t n);
+static uint32_t vap_replay_cfg_hash(const struct own_entry *e);
 
 #define OWN_ORPHAN_GRACE_MS 10000u
 #define OWN_PHY_DEBOUNCE_MS 2000u
@@ -397,6 +406,27 @@ static void own_reap_children(void)
         ;
 }
 
+#ifndef OWN_TEST_PID_OK
+static uint64_t own_pid_start_ticks(int pid)
+{
+    char path[64], line[1024], *p, *save = NULL;
+    if (pid <= 0) return 0;
+    snprintf(path, sizeof(path), "/proc/%d/stat", pid);
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    int got = fgets(line, sizeof(line), f) != NULL;
+    fclose(f);
+    if (!got || !(p = strrchr(line, ')')) || p[1] != ' ') return 0;
+    /* The process name can contain spaces or parentheses. Start at state
+     * (field 3), after the closing parenthesis of comm (field 2). */
+    if (p[2] == 'Z' || p[2] == 'X') return 0;
+    p = strtok_r(p + 2, " ", &save);
+    for (int field = 3; p && field < 22; field++)
+        p = strtok_r(NULL, " ", &save);
+    return p ? strtoull(p, NULL, 10) : 0;
+}
+#endif
+
 static int own_pid_alive(int pid)
 {
     if (pid <= 0) return 0;
@@ -523,6 +553,26 @@ static void own_files_remove(const char *ifname)
     unlink(p);
 }
 
+static void own_forget_applied(struct own_entry *e)
+{
+    e->handed_over = 0;
+    e->applied_len = 0;
+    e->applied_hash = e->applied_cfg_hash = 0;
+    e->applied_to = (struct own_applied_identity){0};
+}
+
+/* Called only after hostapd has successfully applied this configuration. */
+static void own_mark_applied(struct own_entry *e, uint32_t cfg, uint32_t ctx)
+{
+    e->applied_len = e->start_len;
+    e->applied_hash = own_body_hash(e->start, e->start_len);
+    e->applied_cfg_hash = cfg;
+    e->applied_to = (struct own_applied_identity){
+        .start_ticks = own_pid_start_ticks(e->pid), .context = ctx,
+        .pid = e->pid, .ifindex = e->ifindex,
+    };
+}
+
 /* ---- journal ---------------------------------------------------------- */
 
 static int own_save(void)
@@ -544,13 +594,18 @@ static int own_save(void)
         struct own_entry *e = &g_own[i];
         if (!e->used || !e->ifname[0])
             continue;
+        const struct own_applied_identity *a = &e->applied_to;
+        int bound = a->pid == e->pid && a->ifindex == e->ifindex;
         fprintf(f, "port=%04x ifname=%s ifindex=%d owner=%s pid=%d "
                    "created=%d active=%d retiring=%d handed=%d app_len=%u app_hash=%08x "
+                   "app_identity=%08x:%llu "
                    "bssid=%02x:%02x:%02x:%02x:%02x:%02x "
                    "vlan=%u freq=%u section=%s start=",
                 e->port, e->ifname, e->ifindex, own_owner_name(e->owner),
                 e->pid, e->created, e->active, e->retiring, e->handed_over,
                 e->applied_len, e->applied_hash,
+                bound ? a->context : 0,
+                (unsigned long long)(bound ? a->start_ticks : 0),
                 e->bssid[0], e->bssid[1], e->bssid[2],
                 e->bssid[3], e->bssid[4], e->bssid[5],
                 e->vlan, e->freq, e->section[0] ? e->section : "-");
@@ -647,6 +702,14 @@ static void own_load(void)
                 tmp.applied_len = (uint16_t)atoi(val);
             } else if (!strcmp(key, "app_hash")) {
                 tmp.applied_hash = (uint32_t)strtoul(val, NULL, 16);
+            } else if (!strcmp(key, "app_identity")) {
+                unsigned context;
+                unsigned long long ticks;
+                char tail;
+                if (sscanf(val, "%8x:%llu%c", &context, &ticks, &tail) == 2) {
+                    tmp.applied_to.context = context;
+                    tmp.applied_to.start_ticks = ticks;
+                }
             } else if (!strcmp(key, "created")) {
                 tmp.created = atoi(val) ? 1 : 0;
             } else if (!strcmp(key, "active")) {
@@ -699,8 +762,18 @@ static void own_load(void)
             e->start_len = keep_len;
             memcpy(e->start, keep, keep_len);
         }
-        if (e->applied_len && e->start_len)
-            e->applied_cfg_hash = own_cfg_hash(e->start, e->start_len);
+        /* Provisional until the whole journal and current ownership have
+         * been checked. Older rows lack the applied process identity. */
+        own_forget_applied(e);
+        if (tmp.owner == OWN_CAPAGENT && !tmp.retiring && tmp.active &&
+            tmp.start_len && tmp.applied_to.start_ticks) {
+            e->handed_over = tmp.handed_over != 0;
+            e->applied_len = tmp.applied_len;
+            e->applied_hash = tmp.applied_hash;
+            e->applied_to = tmp.applied_to;
+            e->applied_to.pid = tmp.pid;
+            e->applied_to.ifindex = tmp.ifindex;
+        }
         if (!e->pid)
             e->pid = own_hostapd_pid(e->ifname);
         g_own_dirty = 1;
@@ -714,6 +787,31 @@ static void own_load(void)
     fclose(f);
     printf("own: journal %s loaded\n", g_own_path);
     fflush(stdout);
+}
+
+/* Adoption can update pid and ifindex, but it cannot prove the adopted
+ * process applied the desired START. Compare against the original tuple. */
+static void own_verify_applied_replay(int netifd_known)
+{
+    for (int i = 0; i < OWN_MAX; i++) {
+        struct own_entry *e = &g_own[i];
+        if (!e->used || !e->applied_to.start_ticks)
+            continue;
+        const struct own_applied_identity *a = &e->applied_to;
+        uint32_t cfg = 0;
+        if (netifd_known && e->owner == OWN_CAPAGENT && !e->retiring &&
+            e->active && !own_nd_has(e->ifname, NULL, 0) && e->start_len &&
+            e->applied_len == e->start_len &&
+            e->applied_hash == own_body_hash(e->start, e->start_len) &&
+            a->pid > 0 && a->pid == e->pid &&
+            a->ifindex > 0 && a->ifindex == read_sysfs_int(e->ifname, "ifindex") &&
+            iface_is_ap(a->ifindex) && own_pid_start_ticks(a->pid) == a->start_ticks)
+            cfg = vap_replay_cfg_hash(e);
+        if (cfg)
+            e->applied_cfg_hash = cfg;
+        else
+            own_forget_applied(e);
+    }
 }
 
 /* ---- discovery of processes/files that survived a journal loss -------- */
@@ -895,6 +993,7 @@ static void own_detach(struct own_entry *e, const char *why)
     e->pid = 0;
     e->created = 0;
     e->active = 0;
+    own_forget_applied(e);
     g_own_dirty = 1;
 }
 
@@ -1979,8 +2078,11 @@ static void own_init(struct cfg *c)
     own_load();
     own_adopt_pidfiles();
     own_cleanup_stale();
-    if (own_probe(1) == OWN_PROBE_OK)
+    int netifd_known = own_probe(1) == OWN_PROBE_OK;
+    if (netifd_known)
         own_sync_netifd();
+    /* Unknown netifd ownership proves nothing: fail closed. */
+    own_verify_applied_replay(netifd_known);
     own_save();
 
     int n = 0;
