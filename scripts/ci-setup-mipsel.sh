@@ -95,6 +95,8 @@ if [ "$host" = 0 ]; then
     echo "STAGING_DIR=$STAGING_DIR"
     # createvap-restored-test (part of make check) builds capagent.c for the
     # host, which needs the same mbedTLS 3.x there; Ubuntu 24.04 has 2.28.
-    echo "HOST_MBEDTLS=$("$0" --host "$DEST" | sed -n 's/^MBEDTLS=//p')"
+    host_mbedtls=$("$0" --host "$DEST" | sed -n 's/^MBEDTLS=//p')
+    [ -n "$host_mbedtls" ] || die "host mbedTLS setup failed"
+    echo "HOST_MBEDTLS=$host_mbedtls"
 fi
 echo "MBEDTLS=$MBEDTLS"
